@@ -1,0 +1,9 @@
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "build output of cargo and reports of the scripts, which are not in git"
+paths = [
+    '''(^|/)target/''',
+    '''(^|/)reports/''',
+]

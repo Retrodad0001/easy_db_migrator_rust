@@ -1,26 +1,8 @@
-#![allow(
-    clippy::panic,
-    missing_docs,
-    reason = "a test fails by panicking, and a test crate has no public API to document"
-)]
+#![allow(clippy::panic, reason = "a test fails by panicking")]
 
 mod test_helpers;
 
-use std::path::PathBuf;
-use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::SystemTime;
-use std::time::UNIX_EPOCH;
-
-use easy_db_migrator_rust::{
-    DatabaseKind, MigrationConfiguration, try_apply_migrations, try_delete_database_if_exists,
-};
-use sqlx::postgres::PgConnectOptions;
-use sqlx::{Connection, PgConnection, Row};
-use tiberius::{Client, Config, Query};
-use time::OffsetDateTime;
-use tokio::net::TcpStream;
-use tokio_util::compat::TokioAsyncWriteCompatExt;
+use test_helpers::TrackingRow;
 use tracing_test::traced_test;
 
 #[cfg(feature = "postgres")]
@@ -29,5485 +11,2151 @@ use test_helpers::postgres;
 #[cfg(feature = "mssql")]
 use test_helpers::mssql;
 
-#[cfg(feature = "postgres")]
-#[tokio::test]
-#[traced_test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "each step of the test checks the database before and after the call, so the test reads top to bottom"
-)]
-async fn test_given_empty_postgres_database_when_migrations_run_then_every_script_is_applied_and_tracked()
- {
-    const CUSTOMERS: &str = "customers";
-    const DISTRIBUTORS: &str = "distributors";
-    const SCHOOLS: &str = "schools";
+const DEBUG: &str = "DEBUG";
+const WARN: &str = "WARN";
+const ERROR: &str = "ERROR";
+const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-    // What it asserts.
-    // A new PostgreSQL container gets a database with a unique name, the postgres
-    // fixture scripts, and 20211230_001_DoStuffScript.sql excluded. The database
-    // does not exist before the delete. Deleting the database succeeds, logs
-    // "DeleteDatabaseIfExistAsync has executed" at INFO, and leaves no database,
-    // which is the state the run starts from. The migration run succeeds and
-    // logs "setup database executed
-    // successfully", "script was run", "20211230_002_Script2p.sql",
-    // "20211231_001_Script1p.sql" and "migration process executed successfully" at
-    // INFO. The tracking table holds exactly two rows: 20211230_002_Script2p.sql
-    // first and 20211231_001_Script1p.sql second. Each row has an executed_at
-    // between the time before and the time after the run, and the first row has
-    // the crate version. The customers and distributors tables exist, and the
-    // schools table does not.
-    const TOTAL: u8 = 5;
-    const EXCLUDED_SCRIPT: &str = "20211230_001_DoStuffScript.sql";
-    const FIRST_SCRIPT: &str = "20211230_002_Script2p.sql";
-    const SECOND_SCRIPT: &str = "20211231_001_Script1p.sql";
-    const INFO: &str = " INFO ";
-
-    eprintln!("[1/{TOTAL}] BEGIN starting the postgres container");
-    let (_container, connection_string) = postgres::start_the_container().await;
-    let nanos = match SystemTime::now().duration_since(UNIX_EPOCH) {
-        Ok(duration) => duration.subsec_nanos(),
-        Err(error) => panic!("the clock should be after the epoch, and it is not: {error:?}"),
-    };
-    let database_name = format!("testpostgres{}{nanos}", std::process::id());
-    let fixtures_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/postgres")
-        .join("test_scripts");
-    let configuration = MigrationConfiguration::new(
-        connection_string.as_str(),
-        database_name.as_str(),
-        fixtures_path,
-        [EXCLUDED_SCRIPT.to_string()],
-    );
-    let migration_configuration = match configuration {
-        Ok(migration_configuration) => migration_configuration,
-        Err(error) => {
-            panic!("the migration configuration should be valid, and it is not: {error:?}")
-        }
-    };
-    eprintln!("[1/{TOTAL}] END starting the postgres container - passed");
-
-    eprintln!("[2/{TOTAL}] BEGIN deleting the database");
-    let options = match PgConnectOptions::from_str(&connection_string) {
-        Ok(options) => options.database("postgres"),
-        Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-    };
-    let mut connection = match PgConnection::connect_with(&options).await {
-        Ok(connection) => connection,
-        Err(error) => panic!("postgres should accept a connection, and it does not: {error:?}"),
-    };
-    let found: Option<i32> =
-        match sqlx::query_scalar("SELECT 1 FROM pg_database WHERE datname = $1")
-            .bind(&database_name)
-            .fetch_optional(&mut connection)
-            .await
-        {
-            Ok(found) => found,
-            Err(error) => panic!("pg_database should be readable, and it is not: {error:?}"),
-        };
-    assert!(
-        found.is_none(),
-        "the database should not exist before the delete, and it does"
-    );
-    let deleted =
-        try_delete_database_if_exists(DatabaseKind::Postgresql, &migration_configuration).await;
-    assert!(
-        deleted.is_ok(),
-        "the delete should succeed, and it reports {deleted:?}"
-    );
-    logs_assert(|lines: &[&str]| {
-        const EXPECTED: &str = "DeleteDatabaseIfExistAsync has executed";
-        let matching: Vec<&&str> = lines
-            .iter()
-            .filter(|line| line.contains(EXPECTED))
-            .collect();
-        if matching.iter().any(|line| line.contains(INFO)) {
-            Ok(())
-        } else {
-            Err(format!(
-                "the log should hold {EXPECTED:?} at INFO, and it holds {matching:?}"
-            ))
-        }
-    });
-    let found: Option<i32> =
-        match sqlx::query_scalar("SELECT 1 FROM pg_database WHERE datname = $1")
-            .bind(&database_name)
-            .fetch_optional(&mut connection)
-            .await
-        {
-            Ok(found) => found,
-            Err(error) => panic!("pg_database should be readable, and it is not: {error:?}"),
-        };
-    assert!(
-        found.is_none(),
-        "the database should not exist after the delete, and it does"
-    );
-    eprintln!("[2/{TOTAL}] END deleting the database - passed");
-
-    eprintln!("[3/{TOTAL}] BEGIN running the migrations");
-    let before = OffsetDateTime::now_utc();
-    let applied = try_apply_migrations(
-        DatabaseKind::Postgresql,
-        &migration_configuration,
-        &AtomicBool::new(false),
-    )
-    .await;
-    let after = OffsetDateTime::now_utc();
-    assert!(
-        applied.is_ok(),
-        "the migration run should succeed, and it reports {applied:?}"
-    );
-    logs_assert(|lines: &[&str]| {
-        const EXPECTED: [&str; 5] = [
-            "setup database executed successfully",
-            "script was run",
-            FIRST_SCRIPT,
-            SECOND_SCRIPT,
-            "migration process executed successfully",
-        ];
-        for expected in EXPECTED {
-            let matching: Vec<&&str> = lines
-                .iter()
-                .filter(|line| line.contains(expected))
-                .collect();
-            if !matching.iter().any(|line| line.contains(INFO)) {
-                return Err(format!(
-                    "the log should hold {expected:?} at INFO, and it holds {matching:?}"
-                ));
-            }
-        }
-        Ok(())
-    });
-    eprintln!("[3/{TOTAL}] END running the migrations - passed");
-
-    eprintln!("[4/{TOTAL}] BEGIN reading the tracking table");
-    let options = match PgConnectOptions::from_str(&connection_string) {
-        Ok(options) => options.database(&database_name),
-        Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-    };
-    let mut migrated = match PgConnection::connect_with(&options).await {
-        Ok(migrated) => migrated,
-        Err(error) => {
-            panic!("the migrated database should accept a connection, and it does not: {error:?}")
-        }
-    };
-    let rows =
-        match sqlx::query("SELECT filename, executed_at, version FROM DbMigrationsRun ORDER BY id")
-            .fetch_all(&mut migrated)
-            .await
-        {
-            Ok(rows) => rows,
-            Err(error) => panic!("the tracking table should be readable, and it is not: {error:?}"),
-        };
-    let [first, second] = rows.as_slice() else {
-        panic!(
-            "the tracking table should hold 2 rows, and it holds {}",
-            rows.len()
-        );
-    };
-    let first_filename: String = first.get("filename");
-    assert_eq!(
-        first_filename, FIRST_SCRIPT,
-        "the first tracking row should name {FIRST_SCRIPT}, and it names {first_filename}"
-    );
-    let first_executed_at: OffsetDateTime = first.get("executed_at");
-    assert!(
-        before <= first_executed_at && first_executed_at <= after,
-        "the first row should be stamped between {before} and {after}, and it is stamped {first_executed_at}"
-    );
-    let first_version: String = first.get("version");
-    assert_eq!(
-        first_version,
-        env!("CARGO_PKG_VERSION"),
-        "the first row should carry the crate version, and it carries {first_version}"
-    );
-    let second_filename: String = second.get("filename");
-    assert_eq!(
-        second_filename, SECOND_SCRIPT,
-        "the second tracking row should name {SECOND_SCRIPT}, and it names {second_filename}"
-    );
-    let second_executed_at: OffsetDateTime = second.get("executed_at");
-    assert!(
-        before <= second_executed_at && second_executed_at <= after,
-        "the second row should be stamped between {before} and {after}, and it is stamped {second_executed_at}"
-    );
-    eprintln!("[4/{TOTAL}] END reading the tracking table - passed");
-
-    eprintln!("[5/{TOTAL}] BEGIN checking the tables");
-    let customers: Option<String> = match sqlx::query_scalar("SELECT to_regclass($1)::text")
-        .bind(CUSTOMERS)
-        .fetch_one(&mut migrated)
-        .await
-    {
-        Ok(customers) => customers,
-        Err(error) => panic!("to_regclass should answer, and it does not: {error:?}"),
-    };
-    assert!(
-        customers.is_some(),
-        "{CUSTOMERS} should have been created by {FIRST_SCRIPT}, and it does not exist"
-    );
-    let distributors: Option<String> = match sqlx::query_scalar("SELECT to_regclass($1)::text")
-        .bind(DISTRIBUTORS)
-        .fetch_one(&mut migrated)
-        .await
-    {
-        Ok(distributors) => distributors,
-        Err(error) => panic!("to_regclass should answer, and it does not: {error:?}"),
-    };
-    assert!(
-        distributors.is_some(),
-        "{DISTRIBUTORS} should have been created by {SECOND_SCRIPT}, and it does not exist"
-    );
-    let schools: Option<String> = match sqlx::query_scalar("SELECT to_regclass($1)::text")
-        .bind(SCHOOLS)
-        .fetch_one(&mut migrated)
-        .await
-    {
-        Ok(schools) => schools,
-        Err(error) => panic!("to_regclass should answer, and it does not: {error:?}"),
-    };
-    assert!(
-        schools.is_none(),
-        "{SCHOOLS} should not exist because {EXCLUDED_SCRIPT} was excluded, and it exists"
-    );
-    eprintln!("[5/{TOTAL}] END checking the tables - passed");
-}
+const DELETE_SUCCEEDED: &str = "DeleteDatabaseIfExistAsync has executed";
+const DELETE_FAILED: &str = "DeleteDatabaseIfExistAsync executed with error";
+const CANCELLED_FROM_THE_OUTSIDE: &str = "migration process was canceled from the outside";
+const CANCELLED: &str = "migration process was canceled";
+const SETUP_DATABASE_SUCCEEDED: &str = "setup database executed successfully";
+const SETUP_DATABASE_FAILED: &str = "setup database executed with errors";
+const SETUP_TRACKING_TABLE_SUCCEEDED: &str = "setup versioning table executed successfully";
+const SETUP_TRACKING_TABLE_FAILED: &str = "setup versioning table executed with errors";
+const SCRIPTS_NOT_LOADED: &str =
+    "One or more scripts could not be loaded, is the sequence patterns correct?";
+const SCRIPT_WAS_RUN: &str = "script was run";
+const SCRIPT_WAS_ALREADY_RUN: &str = "script was not run because script was already executed";
+const SCRIPT_FAILED: &str = "script was not completed due to exception";
+const SCRIPT_WAS_SKIPPED: &str = "script was skipped due to exception in previous script";
+const MIGRATION_SUCCEEDED: &str = "migration process executed successfully";
+const MIGRATION_FAILED: &str = "migration process executed with errors";
 
 #[cfg(feature = "postgres")]
-#[tokio::test]
-#[traced_test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "each step of the test checks the database before and after the call, so the test reads top to bottom"
-)]
-async fn test_given_postgres_scripts_already_applied_when_migrations_run_again_then_they_are_skipped()
- {
-    // What it asserts.
-    // A new PostgreSQL container gets a database with a unique name, the postgres
-    // fixture scripts, and 20211230_001_DoStuffScript.sql excluded. The database
-    // does not exist before the delete. The delete succeeds, and the database
-    // still does not exist after it. The migrations run once and succeed, and
-    // the tracking table then holds 20211230_002_Script2p.sql and
-    // 20211231_001_Script1p.sql, in that order. The migrations then run a second
-    // time. The second run succeeds, and it
-    // logs "setup database executed successfully", "setup versioning table executed
-    // successfully", "script was not run because script was already executed" and
-    // "migration process executed successfully" at INFO. The tracking table holds
-    // exactly two rows, 20211230_002_Script2p.sql and 20211231_001_Script1p.sql, and
-    // both have an executed_at from the first run, not from the second. The customers
-    // and distributors tables exist, and the schools table does not.
-    const TOTAL: u8 = 6;
-    const FIRST_SCRIPT: &str = "20211230_002_Script2p.sql";
-    const SECOND_SCRIPT: &str = "20211231_001_Script1p.sql";
+const POSTGRES_EXCLUDED_SCRIPT: &str = "20211230_001_DoStuffScript.sql";
+#[cfg(feature = "postgres")]
+const POSTGRES_FIRST_SCRIPT: &str = "20211230_002_Script2p.sql";
+#[cfg(feature = "postgres")]
+const POSTGRES_SECOND_SCRIPT: &str = "20211231_001_Script1p.sql";
+#[cfg(feature = "postgres")]
+const POSTGRES_TRACKING_TABLE: &str = "dbmigrationsrun";
+#[cfg(feature = "postgres")]
+const CUSTOMERS: &str = "customers";
+#[cfg(feature = "postgres")]
+const DISTRIBUTORS: &str = "distributors";
+#[cfg(feature = "postgres")]
+const SCHOOLS: &str = "schools";
 
-    eprintln!("[1/{TOTAL}] BEGIN starting the postgres container");
-    let (_container, connection_string) = postgres::start_the_container().await;
-    let database_name = {
-        let nanos = match SystemTime::now().duration_since(UNIX_EPOCH) {
-            Ok(duration) => duration.subsec_nanos(),
-            Err(error) => panic!("the clock should be after the epoch, and it is not: {error:?}"),
-        };
-        format!("testpostgres{}{nanos}", std::process::id())
-    };
-    let migration_configuration = match MigrationConfiguration::new(
-        connection_string.as_str(),
-        database_name.as_str(),
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/postgres")
-            .join("test_scripts"),
-        ["20211230_001_DoStuffScript.sql".to_string()],
-    ) {
-        Ok(value) => value,
-        Err(error) => panic!("invalid migration configuration: {error:?}"),
-    };
-    eprintln!("[1/{TOTAL}] END starting the postgres container - passed");
+#[cfg(feature = "mssql")]
+const MSSQL_EXCLUDED_SCRIPT: &str = "20211230_001_CreateDB.sql";
+#[cfg(feature = "mssql")]
+const MSSQL_FIRST_SCRIPT: &str = "20211230_002_Script2.sql";
+#[cfg(feature = "mssql")]
+const MSSQL_SECOND_SCRIPT: &str = "20211231_001_Script1.sql";
+#[cfg(feature = "mssql")]
+const MSSQL_TRACKING_TABLE: &str = "DbMigrationsRun";
+#[cfg(feature = "mssql")]
+const BB: &str = "bb";
+#[cfg(feature = "mssql")]
+const AA: &str = "aa";
+#[cfg(feature = "mssql")]
+const PLACEHOLDER: &str = "placeholder";
 
-    eprintln!("[2/{TOTAL}] BEGIN deleting the database");
-    let existing = {
-        let options = match PgConnectOptions::from_str(&connection_string) {
-            Ok(options) => options.database("postgres"),
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        let mut connection = match PgConnection::connect_with(&options).await {
-            Ok(connection) => connection,
-            Err(error) => panic!("postgres should accept a connection, and it does not: {error:?}"),
-        };
-        let found: Option<i32> =
-            match sqlx::query_scalar("SELECT 1 FROM pg_database WHERE datname = $1")
-                .bind(&database_name)
-                .fetch_optional(&mut connection)
-                .await
-            {
-                Ok(found) => found,
-                Err(error) => panic!("pg_database should be readable, and it is not: {error:?}"),
-            };
-        found.is_some()
-    };
-    assert!(
-        !existing,
-        "expected the database to not exist before the delete"
-    );
-    match try_delete_database_if_exists(DatabaseKind::Postgresql, &migration_configuration).await {
-        Ok(value) => value,
-        Err(error) => panic!("expected DeleteDatabaseIfExistAsync to succeed: {error:?}"),
-    }
-    let existing_2 = {
-        let options = match PgConnectOptions::from_str(&connection_string) {
-            Ok(options) => options.database("postgres"),
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        let mut connection = match PgConnection::connect_with(&options).await {
-            Ok(connection) => connection,
-            Err(error) => panic!("postgres should accept a connection, and it does not: {error:?}"),
-        };
-        let found: Option<i32> =
-            match sqlx::query_scalar("SELECT 1 FROM pg_database WHERE datname = $1")
-                .bind(&database_name)
-                .fetch_optional(&mut connection)
-                .await
-            {
-                Ok(found) => found,
-                Err(error) => panic!("pg_database should be readable, and it is not: {error:?}"),
-            };
-        found.is_some()
-    };
-    assert!(
-        !existing_2,
-        "expected the database to not exist after the delete, before the first run"
-    );
-    eprintln!("[2/{TOTAL}] END deleting the database - passed");
+const MARKER_TABLE: &str = "marker_table";
+const SLOW_TABLE: &str = "slow_table";
+const LATER_TABLE: &str = "later_table";
 
-    eprintln!("[3/{TOTAL}] BEGIN running the migrations the first time");
-    let first_run_started_at = OffsetDateTime::now_utc();
-    match try_apply_migrations(
-        DatabaseKind::Postgresql,
-        &migration_configuration,
-        &AtomicBool::new(false),
-    )
-    .await
-    {
-        Ok(value) => value,
-        Err(error) => panic!("expected the first migration run to succeed: {error:?}"),
-    }
-    let first_run_finished_at = OffsetDateTime::now_utc();
-    let rows_after_the_first_run = {
-        let options = match PgConnectOptions::from_str(&connection_string) {
-            Ok(options) => options.database(&database_name),
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        let mut connection = match PgConnection::connect_with(&options).await {
-            Ok(connection) => connection,
-            Err(error) => panic!("postgres should accept a connection, and it does not: {error:?}"),
-        };
-        let rows = match sqlx::query(
-            "SELECT filename, executed_at, version FROM DbMigrationsRun ORDER BY id",
-        )
-        .fetch_all(&mut connection)
-        .await
-        {
-            Ok(rows) => rows,
-            Err(error) => panic!("the tracking table should be readable, and it is not: {error:?}"),
-        };
-        rows.into_iter()
-            .map(|row| {
-                (
-                    row.get::<String, _>("filename"),
-                    row.get::<OffsetDateTime, _>("executed_at"),
-                    row.get::<String, _>("version"),
-                )
-            })
-            .collect::<Vec<(String, OffsetDateTime, String)>>()
-    };
-    let filenames_after_the_first_run: Vec<&str> = rows_after_the_first_run
+/// Checks that one captured log line holds every text of `expected` at `level`.
+fn check_a_log_line_holds(lines: &[&str], expected: &[&str], level: &str) -> Result<(), String> {
+    let level_marker = format!(" {level} ");
+    let matching: Vec<&&str> = lines
         .iter()
-        .map(|tracking_row| tracking_row.0.as_str())
+        .filter(|line| expected.iter().all(|text| line.contains(text)))
         .collect();
-    assert_eq!(
-        filenames_after_the_first_run,
-        ["20211230_002_Script2p.sql", "20211231_001_Script1p.sql"],
-        "expected the first run to track both scripts, before the second run"
-    );
-    eprintln!("[3/{TOTAL}] END running the migrations the first time - passed");
-
-    eprintln!("[4/{TOTAL}] BEGIN running the migrations the second time");
-    match try_apply_migrations(
-        DatabaseKind::Postgresql,
-        &migration_configuration,
-        &AtomicBool::new(false),
-    )
-    .await
+    if matching
+        .iter()
+        .any(|line| line.contains(level_marker.as_str()))
     {
-        Ok(value) => value,
-        Err(error) => panic!("expected the second migration run to succeed: {error:?}"),
+        Ok(())
+    } else {
+        Err(format!(
+            "the log should hold {expected:?} at {level}, and it holds {matching:?}"
+        ))
     }
-    logs_assert(|lines: &[&str]| {
-        const EXPECTED: &str = "setup database executed successfully";
-        const LEVEL: &str = " INFO ";
-        let matching: Vec<&&str> = lines
-            .iter()
-            .filter(|line| line.contains(EXPECTED))
-            .collect();
-        if matching.iter().any(|line| line.contains(LEVEL)) {
-            Ok(())
-        } else {
-            Err(format!(
-                "the log should hold {EXPECTED:?} at INFO, and it holds {matching:?}"
-            ))
-        }
-    });
-    logs_assert(|lines: &[&str]| {
-        const EXPECTED: &str = "setup versioning table executed successfully";
-        const LEVEL: &str = " INFO ";
-        let matching: Vec<&&str> = lines
-            .iter()
-            .filter(|line| line.contains(EXPECTED))
-            .collect();
-        if matching.iter().any(|line| line.contains(LEVEL)) {
-            Ok(())
-        } else {
-            Err(format!(
-                "the log should hold {EXPECTED:?} at INFO, and it holds {matching:?}"
-            ))
-        }
-    });
-    logs_assert(|lines: &[&str]| {
-        const EXPECTED: &str = "script was not run because script was already executed";
-        const LEVEL: &str = " INFO ";
-        let matching: Vec<&&str> = lines
-            .iter()
-            .filter(|line| line.contains(EXPECTED))
-            .collect();
-        if matching.iter().any(|line| line.contains(LEVEL)) {
-            Ok(())
-        } else {
-            Err(format!(
-                "the log should hold {EXPECTED:?} at INFO, and it holds {matching:?}"
-            ))
-        }
-    });
-    logs_assert(|lines: &[&str]| {
-        const EXPECTED: &str = "migration process executed successfully";
-        const LEVEL: &str = " INFO ";
-        let matching: Vec<&&str> = lines
-            .iter()
-            .filter(|line| line.contains(EXPECTED))
-            .collect();
-        if matching.iter().any(|line| line.contains(LEVEL)) {
-            Ok(())
-        } else {
-            Err(format!(
-                "the log should hold {EXPECTED:?} at INFO, and it holds {matching:?}"
-            ))
-        }
-    });
-    eprintln!("[4/{TOTAL}] END running the migrations the second time - passed");
+}
 
-    eprintln!("[5/{TOTAL}] BEGIN reading the tracking table");
-    let rows = {
-        let options = match PgConnectOptions::from_str(&connection_string) {
-            Ok(options) => options.database(&database_name),
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        let mut connection = match PgConnection::connect_with(&options).await {
-            Ok(connection) => connection,
-            Err(error) => panic!("postgres should accept a connection, and it does not: {error:?}"),
-        };
-        let rows = match sqlx::query(
-            "SELECT filename, executed_at, version FROM DbMigrationsRun ORDER BY id",
-        )
-        .fetch_all(&mut connection)
-        .await
-        {
-            Ok(rows) => rows,
-            Err(error) => panic!("the tracking table should be readable, and it is not: {error:?}"),
-        };
-        rows.into_iter()
-            .map(|row| {
-                (
-                    row.get::<String, _>("filename"),
-                    row.get::<OffsetDateTime, _>("executed_at"),
-                    row.get::<String, _>("version"),
-                )
-            })
-            .collect::<Vec<(String, OffsetDateTime, String)>>()
-    };
-    let [first, second] = rows.as_slice() else {
-        panic!("expected exactly 2 tracking rows, got {rows:#?}");
-    };
-    assert_eq!(
-        first.0, FIRST_SCRIPT,
-        "the first tracking row should name {}, and it names {}",
-        "20211230_002_Script2p.sql", first.0
-    );
-    assert!(
-        first_run_started_at <= first.1,
-        "the first tracking row should be stamped at or after {}, and it is stamped {}",
-        first_run_started_at,
-        first.1
-    );
-    assert!(
-        first.1 <= first_run_finished_at,
-        "the first tracking row should be stamped at or before {}, and it is stamped {}",
-        first_run_finished_at,
-        first.1
-    );
-    assert_eq!(
-        second.0, SECOND_SCRIPT,
-        "the second tracking row should name {}, and it names {}",
-        "20211231_001_Script1p.sql", second.0
-    );
-    assert!(
-        first_run_started_at <= second.1,
-        "the second tracking row should be stamped at or after {}, and it is stamped {}",
-        first_run_started_at,
-        second.1
-    );
-    assert!(
-        second.1 <= first_run_finished_at,
-        "the second tracking row should be stamped at or before {}, and it is stamped {}",
-        first_run_finished_at,
-        second.1
-    );
-    eprintln!("[5/{TOTAL}] END reading the tracking table - passed");
+/// Checks that exactly `count` captured log lines hold every text of `expected` at `level`.
+fn check_log_lines_hold(
+    lines: &[&str],
+    expected: &[&str],
+    level: &str,
+    count: usize,
+) -> Result<(), String> {
+    let level_marker = format!(" {level} ");
+    let matching: Vec<&&str> = lines
+        .iter()
+        .filter(|line| {
+            line.contains(level_marker.as_str()) && expected.iter().all(|text| line.contains(text))
+        })
+        .collect();
+    if matching.len() == count {
+        Ok(())
+    } else {
+        Err(format!(
+            "the log should hold {expected:?} at {level} {count} times, and it holds {matching:?}"
+        ))
+    }
+}
 
-    eprintln!("[6/{TOTAL}] BEGIN checking the tables");
-    let table_existing = {
-        let options = match PgConnectOptions::from_str(&connection_string) {
-            Ok(options) => options.database(&database_name),
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        let mut connection = match PgConnection::connect_with(&options).await {
-            Ok(connection) => connection,
-            Err(error) => panic!("postgres should accept a connection, and it does not: {error:?}"),
-        };
-        let regclass: Option<String> = match sqlx::query_scalar("SELECT to_regclass($1)::text")
-            .bind("customers")
-            .fetch_one(&mut connection)
-            .await
-        {
-            Ok(regclass) => regclass,
-            Err(error) => panic!("to_regclass should answer, and it does not: {error:?}"),
-        };
-        regclass.is_some()
-    };
-    assert!(
-        table_existing,
-        "expected customers table to have been created by 20211230_002_Script2p.sql"
-    );
-    let table_existing_2 = {
-        let options = match PgConnectOptions::from_str(&connection_string) {
-            Ok(options) => options.database(&database_name),
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        let mut connection = match PgConnection::connect_with(&options).await {
-            Ok(connection) => connection,
-            Err(error) => panic!("postgres should accept a connection, and it does not: {error:?}"),
-        };
-        let regclass: Option<String> = match sqlx::query_scalar("SELECT to_regclass($1)::text")
-            .bind("distributors")
-            .fetch_one(&mut connection)
-            .await
-        {
-            Ok(regclass) => regclass,
-            Err(error) => panic!("to_regclass should answer, and it does not: {error:?}"),
-        };
-        regclass.is_some()
-    };
-    assert!(
-        table_existing_2,
-        "expected distributors table to have been created by 20211231_001_Script1p.sql"
-    );
-    let table_existing_3 = {
-        let options = match PgConnectOptions::from_str(&connection_string) {
-            Ok(options) => options.database(&database_name),
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        let mut connection = match PgConnection::connect_with(&options).await {
-            Ok(connection) => connection,
-            Err(error) => panic!("postgres should accept a connection, and it does not: {error:?}"),
-        };
-        let regclass: Option<String> = match sqlx::query_scalar("SELECT to_regclass($1)::text")
-            .bind("schools")
-            .fetch_one(&mut connection)
-            .await
-        {
-            Ok(regclass) => regclass,
-            Err(error) => panic!("to_regclass should answer, and it does not: {error:?}"),
-        };
-        regclass.is_some()
-    };
-    assert!(
-        !table_existing_3,
-        "expected schools table to not exist since 20211230_001_DoStuffScript.sql was excluded"
-    );
-    eprintln!("[6/{TOTAL}] END checking the tables - passed");
+/// The filenames of the tracking rows, in the order of the rows.
+#[must_use]
+fn filenames_of(rows: &[TrackingRow]) -> Vec<&str> {
+    rows.iter().map(|row| row.filename.as_str()).collect()
 }
 
 #[cfg(feature = "postgres")]
 #[tokio::test]
 #[traced_test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "each step of the test checks the database before and after the call, so the test reads top to bottom"
-)]
-async fn test_given_cancelled_flag_when_postgres_migrations_run_then_the_run_stops() {
-    // What it asserts.
-    // A new PostgreSQL container gets a database with a unique name and the
-    // postgres fixture scripts. The database does not exist before the delete.
-    // The delete succeeds, and the database still does not exist after it. The
-    // cancel flag is set to true, and the migrations run. The run still returns success, logs "migration
-    // process was canceled from the outside" at WARN, and creates no database.
-    const TOTAL: u8 = 4;
-
-    eprintln!("[1/{TOTAL}] BEGIN starting the postgres container");
-    let (_container, connection_string) = postgres::start_the_container().await;
-    let database_name = {
-        let nanos = match SystemTime::now().duration_since(UNIX_EPOCH) {
-            Ok(duration) => duration.subsec_nanos(),
-            Err(error) => panic!("the clock should be after the epoch, and it is not: {error:?}"),
-        };
-        format!("testpostgres{}{nanos}", std::process::id())
-    };
-    let migration_configuration = match MigrationConfiguration::new(
-        connection_string.as_str(),
-        database_name.as_str(),
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/postgres")
-            .join("test_scripts"),
-        ["20211230_001_DoStuffScript.sql".to_string()],
-    ) {
-        Ok(value) => value,
-        Err(error) => panic!("invalid migration configuration: {error:?}"),
-    };
-    eprintln!("[1/{TOTAL}] END starting the postgres container - passed");
-
-    eprintln!("[2/{TOTAL}] BEGIN deleting the database and setting the cancel flag");
-    let existing_3 = {
-        let options = match PgConnectOptions::from_str(&connection_string) {
-            Ok(options) => options.database("postgres"),
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        let mut connection = match PgConnection::connect_with(&options).await {
-            Ok(connection) => connection,
-            Err(error) => panic!("postgres should accept a connection, and it does not: {error:?}"),
-        };
-        let found: Option<i32> =
-            match sqlx::query_scalar("SELECT 1 FROM pg_database WHERE datname = $1")
-                .bind(&database_name)
-                .fetch_optional(&mut connection)
-                .await
-            {
-                Ok(found) => found,
-                Err(error) => panic!("pg_database should be readable, and it is not: {error:?}"),
-            };
-        found.is_some()
-    };
-    assert!(
-        !existing_3,
-        "expected the database to not exist before the delete"
+async fn given_there_is_no_postgres_database_when_migrations_run_then_the_run_succeeds() {
+    let outcome = postgres::run_the_migrations_on_an_empty_database().await;
+    assert_eq!(
+        outcome.action.result,
+        Ok(()),
+        "the run should succeed, and it reports {:?}",
+        outcome.action.result
     );
-    match try_delete_database_if_exists(DatabaseKind::Postgresql, &migration_configuration).await {
-        Ok(value) => value,
-        Err(error) => panic!("expected DeleteDatabaseIfExistAsync to succeed: {error:?}"),
-    }
-    let existing_4 = {
-        let options = match PgConnectOptions::from_str(&connection_string) {
-            Ok(options) => options.database("postgres"),
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        let mut connection = match PgConnection::connect_with(&options).await {
-            Ok(connection) => connection,
-            Err(error) => panic!("postgres should accept a connection, and it does not: {error:?}"),
-        };
-        let found: Option<i32> =
-            match sqlx::query_scalar("SELECT 1 FROM pg_database WHERE datname = $1")
-                .bind(&database_name)
-                .fetch_optional(&mut connection)
-                .await
-            {
-                Ok(found) => found,
-                Err(error) => panic!("pg_database should be readable, and it is not: {error:?}"),
-            };
-        found.is_some()
-    };
-    assert!(
-        !existing_4,
-        "expected the database to not exist after the delete, before the run"
-    );
-    let is_cancelled = AtomicBool::new(false);
-    is_cancelled.store(true, Ordering::SeqCst);
-    eprintln!("[2/{TOTAL}] END deleting the database and setting the cancel flag - passed");
-
-    eprintln!("[3/{TOTAL}] BEGIN running the migrations");
-    match try_apply_migrations(
-        DatabaseKind::Postgresql,
-        &migration_configuration,
-        &is_cancelled,
-    )
-    .await
-    {
-        Ok(value) => value,
-        Err(error) => panic!("expected a cancelled run to still report success: {error:?}"),
-    }
-    logs_assert(|lines: &[&str]| {
-        const EXPECTED: &str = "migration process was canceled from the outside";
-        const LEVEL: &str = " WARN ";
-        let matching: Vec<&&str> = lines
-            .iter()
-            .filter(|line| line.contains(EXPECTED))
-            .collect();
-        if matching.iter().any(|line| line.contains(LEVEL)) {
-            Ok(())
-        } else {
-            Err(format!(
-                "the log should hold {EXPECTED:?} at WARN, and it holds {matching:?}"
-            ))
-        }
-    });
-    eprintln!("[3/{TOTAL}] END running the migrations - passed");
-
-    eprintln!("[4/{TOTAL}] BEGIN checking the database");
-    let existing_5 = {
-        let options = match PgConnectOptions::from_str(&connection_string) {
-            Ok(options) => options.database("postgres"),
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        let mut connection = match PgConnection::connect_with(&options).await {
-            Ok(connection) => connection,
-            Err(error) => panic!("postgres should accept a connection, and it does not: {error:?}"),
-        };
-        let found: Option<i32> =
-            match sqlx::query_scalar("SELECT 1 FROM pg_database WHERE datname = $1")
-                .bind(&database_name)
-                .fetch_optional(&mut connection)
-                .await
-            {
-                Ok(found) => found,
-                Err(error) => panic!("pg_database should be readable, and it is not: {error:?}"),
-            };
-        found.is_some()
-    };
-    assert!(
-        !existing_5,
-        "expected database to not have been created since migration was cancelled before any setup ran"
-    );
-    eprintln!("[4/{TOTAL}] END checking the database - passed");
 }
 
 #[cfg(feature = "postgres")]
 #[tokio::test]
 #[traced_test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "each step of the test checks the database before and after the call, so the test reads top to bottom"
-)]
-async fn test_given_failing_postgres_script_when_migrations_run_then_failure_is_reported_and_later_scripts_do_not_run()
+async fn given_there_is_no_postgres_database_when_migrations_run_then_the_log_holds_that_the_database_is_set_up()
  {
-    const LEVEL: &str = " ERROR ";
+    let _outcome = postgres::run_the_migrations_on_an_empty_database().await;
+    logs_assert(|lines: &[&str]| check_a_log_line_holds(lines, &[SETUP_DATABASE_SUCCEEDED], DEBUG));
+}
 
-    // What it asserts.
-    // A new PostgreSQL container gets a database with a unique name and the postgres
-    // failure fixture scripts: a good script, a broken script and a later script.
-    // The database does not exist before the delete. The delete succeeds, and the
-    // database still does not exist after it. The migrations run. The run fails
-    // with "migration
-    // process executed with errors", logged at ERROR, and logs "script was not
-    // completed due to exception" at ERROR and "script was skipped due to exception
-    // in previous script" at WARN. The tracking table holds exactly one row,
-    // 20220101_001_GoodScriptp.sql, with an executed_at between the time before and
-    // the time after the run and the crate version. The only tables are
-    // dbmigrationsrun and good_table.
-    const TOTAL: u8 = 5;
-    const GOOD_SCRIPT: &str = "20220101_001_GoodScriptp.sql";
-    const RUN_FAILURE: &str = "migration process executed with errors";
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_there_is_no_postgres_database_when_migrations_run_then_the_log_holds_that_the_first_script_was_run()
+ {
+    let _outcome = postgres::run_the_migrations_on_an_empty_database().await;
+    logs_assert(|lines: &[&str]| {
+        check_a_log_line_holds(lines, &[SCRIPT_WAS_RUN, POSTGRES_FIRST_SCRIPT], DEBUG)
+    });
+}
 
-    eprintln!("[1/{TOTAL}] BEGIN starting the postgres container");
-    let (_container, connection_string) = postgres::start_the_container().await;
-    let database_name = {
-        let nanos = match SystemTime::now().duration_since(UNIX_EPOCH) {
-            Ok(duration) => duration.subsec_nanos(),
-            Err(error) => panic!("the clock should be after the epoch, and it is not: {error:?}"),
-        };
-        format!("testpostgres{}{nanos}", std::process::id())
-    };
-    let migration_configuration = match MigrationConfiguration::new(
-        connection_string.as_str(),
-        database_name.as_str(),
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/postgres")
-            .join("test_scripts_failure"),
-        Vec::<String>::new(),
-    ) {
-        Ok(value) => value,
-        Err(error) => panic!("invalid migration configuration: {error:?}"),
-    };
-    eprintln!("[1/{TOTAL}] END starting the postgres container - passed");
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_there_is_no_postgres_database_when_migrations_run_then_the_log_holds_that_the_second_script_was_run()
+ {
+    let _outcome = postgres::run_the_migrations_on_an_empty_database().await;
+    logs_assert(|lines: &[&str]| {
+        check_a_log_line_holds(lines, &[SCRIPT_WAS_RUN, POSTGRES_SECOND_SCRIPT], DEBUG)
+    });
+}
 
-    eprintln!("[2/{TOTAL}] BEGIN deleting the database");
-    let existing_6 = {
-        let options = match PgConnectOptions::from_str(&connection_string) {
-            Ok(options) => options.database("postgres"),
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        let mut connection = match PgConnection::connect_with(&options).await {
-            Ok(connection) => connection,
-            Err(error) => panic!("postgres should accept a connection, and it does not: {error:?}"),
-        };
-        let found: Option<i32> =
-            match sqlx::query_scalar("SELECT 1 FROM pg_database WHERE datname = $1")
-                .bind(&database_name)
-                .fetch_optional(&mut connection)
-                .await
-            {
-                Ok(found) => found,
-                Err(error) => panic!("pg_database should be readable, and it is not: {error:?}"),
-            };
-        found.is_some()
-    };
-    assert!(
-        !existing_6,
-        "expected the database to not exist before the delete"
-    );
-    match try_delete_database_if_exists(DatabaseKind::Postgresql, &migration_configuration).await {
-        Ok(value) => value,
-        Err(error) => panic!("expected DeleteDatabaseIfExistAsync to succeed: {error:?}"),
-    }
-    let existing_7 = {
-        let options = match PgConnectOptions::from_str(&connection_string) {
-            Ok(options) => options.database("postgres"),
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        let mut connection = match PgConnection::connect_with(&options).await {
-            Ok(connection) => connection,
-            Err(error) => panic!("postgres should accept a connection, and it does not: {error:?}"),
-        };
-        let found: Option<i32> =
-            match sqlx::query_scalar("SELECT 1 FROM pg_database WHERE datname = $1")
-                .bind(&database_name)
-                .fetch_optional(&mut connection)
-                .await
-            {
-                Ok(found) => found,
-                Err(error) => panic!("pg_database should be readable, and it is not: {error:?}"),
-            };
-        found.is_some()
-    };
-    assert!(
-        !existing_7,
-        "expected the database to not exist after the delete, before the run"
-    );
-    eprintln!("[2/{TOTAL}] END deleting the database - passed");
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_there_is_no_postgres_database_when_migrations_run_then_the_log_holds_that_the_migration_process_succeeded()
+ {
+    let _outcome = postgres::run_the_migrations_on_an_empty_database().await;
+    logs_assert(|lines: &[&str]| check_a_log_line_holds(lines, &[MIGRATION_SUCCEEDED], DEBUG));
+}
 
-    eprintln!("[3/{TOTAL}] BEGIN running the migrations");
-    let before = OffsetDateTime::now_utc();
-    let message = match try_apply_migrations(
-        DatabaseKind::Postgresql,
-        &migration_configuration,
-        &AtomicBool::new(false),
-    )
-    .await
-    {
-        Ok(()) => panic!("expected the migration run to report failure when a script fails"),
-        Err(error_kind) => error_kind.to_string(),
-    };
-    let after = OffsetDateTime::now_utc();
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_there_is_no_postgres_database_when_migrations_run_then_the_tracking_table_names_both_scripts_in_order()
+ {
+    let outcome = postgres::run_the_migrations_on_an_empty_database().await;
+    let rows =
+        postgres::read_the_tracking_rows(&outcome.connection_string, &outcome.database_name).await;
+    let filenames = filenames_of(&rows);
     assert_eq!(
-        message, RUN_FAILURE,
-        "the run should report {}, and it reports {}",
-        "migration process executed with errors", message
+        filenames,
+        [POSTGRES_FIRST_SCRIPT, POSTGRES_SECOND_SCRIPT],
+        "the tracking table should name {POSTGRES_FIRST_SCRIPT} and {POSTGRES_SECOND_SCRIPT} in order, and it names {filenames:?}"
     );
-    logs_assert(|lines: &[&str]| {
-        let expected: &str = &message;
-        let matching: Vec<&&str> = lines
-            .iter()
-            .filter(|line| line.contains(expected))
-            .collect();
-        if matching.iter().any(|line| line.contains(LEVEL)) {
-            Ok(())
-        } else {
-            Err(format!(
-                "the log should hold {expected:?} at ERROR, and it holds {matching:?}"
-            ))
-        }
-    });
-    logs_assert(|lines: &[&str]| {
-        const EXPECTED: &str = "script was not completed due to exception";
-        const LEVEL: &str = " ERROR ";
-        let matching: Vec<&&str> = lines
-            .iter()
-            .filter(|line| line.contains(EXPECTED))
-            .collect();
-        if matching.iter().any(|line| line.contains(LEVEL)) {
-            Ok(())
-        } else {
-            Err(format!(
-                "the log should hold {EXPECTED:?} at ERROR, and it holds {matching:?}"
-            ))
-        }
-    });
-    logs_assert(|lines: &[&str]| {
-        const EXPECTED: &str = "script was skipped due to exception in previous script";
-        const LEVEL: &str = " WARN ";
-        let matching: Vec<&&str> = lines
-            .iter()
-            .filter(|line| line.contains(EXPECTED))
-            .collect();
-        if matching.iter().any(|line| line.contains(LEVEL)) {
-            Ok(())
-        } else {
-            Err(format!(
-                "the log should hold {EXPECTED:?} at WARN, and it holds {matching:?}"
-            ))
-        }
-    });
-    eprintln!("[3/{TOTAL}] END running the migrations - passed");
+}
 
-    eprintln!("[4/{TOTAL}] BEGIN reading the tracking table");
-    let rows = {
-        let options = match PgConnectOptions::from_str(&connection_string) {
-            Ok(options) => options.database(&database_name),
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        let mut connection = match PgConnection::connect_with(&options).await {
-            Ok(connection) => connection,
-            Err(error) => panic!("postgres should accept a connection, and it does not: {error:?}"),
-        };
-        let rows = match sqlx::query(
-            "SELECT filename, executed_at, version FROM DbMigrationsRun ORDER BY id",
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_there_is_no_postgres_database_when_migrations_run_then_every_tracking_row_is_stamped_during_the_run()
+ {
+    let outcome = postgres::run_the_migrations_on_an_empty_database().await;
+    let rows =
+        postgres::read_the_tracking_rows(&outcome.connection_string, &outcome.database_name).await;
+    assert!(
+        !rows.is_empty()
+            && rows
+                .iter()
+                .all(|row| outcome.action.started_at <= row.executed_at
+                    && row.executed_at <= outcome.action.ended_at),
+        "every tracking row should be stamped during the run, between {} and {}, and the rows are {rows:#?}",
+        outcome.action.started_at,
+        outcome.action.ended_at
+    );
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_there_is_no_postgres_database_when_migrations_run_then_every_tracking_row_carries_the_crate_version()
+ {
+    let outcome = postgres::run_the_migrations_on_an_empty_database().await;
+    let rows =
+        postgres::read_the_tracking_rows(&outcome.connection_string, &outcome.database_name).await;
+    assert!(
+        !rows.is_empty() && rows.iter().all(|row| row.version == CRATE_VERSION),
+        "every tracking row should carry the crate version {CRATE_VERSION}, and the rows are {rows:#?}"
+    );
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_there_is_no_postgres_database_when_migrations_run_then_the_table_of_the_first_script_exists()
+ {
+    let outcome = postgres::run_the_migrations_on_an_empty_database().await;
+    assert!(
+        postgres::table_exists(
+            &outcome.connection_string,
+            &outcome.database_name,
+            CUSTOMERS
         )
-        .fetch_all(&mut connection)
-        .await
-        {
-            Ok(rows) => rows,
-            Err(error) => panic!("the tracking table should be readable, and it is not: {error:?}"),
-        };
-        rows.into_iter()
-            .map(|row| {
-                (
-                    row.get::<String, _>("filename"),
-                    row.get::<OffsetDateTime, _>("executed_at"),
-                    row.get::<String, _>("version"),
-                )
-            })
-            .collect::<Vec<(String, OffsetDateTime, String)>>()
-    };
-    let [only] = rows.as_slice() else {
-        panic!("expected exactly 1 tracking row for the one script that succeeded, got {rows:#?}");
-    };
-    assert_eq!(
-        only.0, GOOD_SCRIPT,
-        "the only tracking row should name {}, and it names {}",
-        "20220101_001_GoodScriptp.sql", only.0
+        .await,
+        "{CUSTOMERS} should have been created by {POSTGRES_FIRST_SCRIPT}, and it does not exist"
     );
-    assert!(
-        before <= only.1 && only.1 <= after,
-        "the only tracking row should be stamped between {} and {}, and it is stamped {}",
-        before,
-        after,
-        only.1
-    );
-    assert_eq!(
-        only.2,
-        env!("CARGO_PKG_VERSION"),
-        "the only tracking row should carry the crate version, and it carries {}",
-        only.2
-    );
-    eprintln!("[4/{TOTAL}] END reading the tracking table - passed");
+}
 
-    eprintln!("[5/{TOTAL}] BEGIN checking the tables");
-    let tables = {
-        let options = match PgConnectOptions::from_str(&connection_string) {
-            Ok(options) => options.database(&database_name),
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        let mut connection = match PgConnection::connect_with(&options).await {
-            Ok(connection) => connection,
-            Err(error) => panic!("postgres should accept a connection, and it does not: {error:?}"),
-        };
-        let rows = match sqlx::query(
-            "SELECT tablename FROM pg_catalog.pg_tables WHERE schemaname = 'public' ORDER BY tablename",
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_there_is_no_postgres_database_when_migrations_run_then_the_table_of_the_second_script_exists()
+ {
+    let outcome = postgres::run_the_migrations_on_an_empty_database().await;
+    assert!(
+        postgres::table_exists(
+            &outcome.connection_string,
+            &outcome.database_name,
+            DISTRIBUTORS
         )
-        .fetch_all(&mut connection)
-        .await
-        {
-            Ok(rows) => rows,
-            Err(error) => panic!("pg_tables should be readable, and it is not: {error:?}"),
-        };
-        rows.into_iter()
-            .map(|row| row.get("tablename"))
-            .collect::<Vec<String>>()
-    };
+        .await,
+        "{DISTRIBUTORS} should have been created by {POSTGRES_SECOND_SCRIPT}, and it does not exist"
+    );
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_there_is_no_postgres_database_when_migrations_run_then_the_table_of_the_excluded_script_does_not_exist()
+ {
+    let outcome = postgres::run_the_migrations_on_an_empty_database().await;
+    assert!(
+        !postgres::table_exists(&outcome.connection_string, &outcome.database_name, SCHOOLS).await,
+        "{SCHOOLS} should not exist because {POSTGRES_EXCLUDED_SCRIPT} was excluded, and it exists"
+    );
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_every_postgres_script_is_in_the_tracking_table_when_migrations_run_then_the_run_succeeds()
+ {
+    let (outcome, _first_run) = postgres::run_the_migrations_a_second_time().await;
+    assert_eq!(
+        outcome.action.result,
+        Ok(()),
+        "the second run should succeed, and it reports {:?}",
+        outcome.action.result
+    );
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_every_postgres_script_is_in_the_tracking_table_when_migrations_run_then_the_log_holds_that_the_database_is_set_up()
+ {
+    let (_outcome, _first_run) = postgres::run_the_migrations_a_second_time().await;
+    logs_assert(|lines: &[&str]| {
+        check_log_lines_hold(lines, &[SETUP_DATABASE_SUCCEEDED], DEBUG, 2)
+    });
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_every_postgres_script_is_in_the_tracking_table_when_migrations_run_then_the_log_holds_that_the_tracking_table_is_set_up()
+ {
+    let (_outcome, _first_run) = postgres::run_the_migrations_a_second_time().await;
+    logs_assert(|lines: &[&str]| {
+        check_log_lines_hold(lines, &[SETUP_TRACKING_TABLE_SUCCEEDED], DEBUG, 2)
+    });
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_every_postgres_script_is_in_the_tracking_table_when_migrations_run_then_the_log_holds_that_the_scripts_were_already_run()
+ {
+    let (_outcome, _first_run) = postgres::run_the_migrations_a_second_time().await;
+    logs_assert(|lines: &[&str]| check_a_log_line_holds(lines, &[SCRIPT_WAS_ALREADY_RUN], DEBUG));
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_every_postgres_script_is_in_the_tracking_table_when_migrations_run_then_the_log_holds_that_the_migration_process_succeeded()
+ {
+    let (_outcome, _first_run) = postgres::run_the_migrations_a_second_time().await;
+    logs_assert(|lines: &[&str]| check_log_lines_hold(lines, &[MIGRATION_SUCCEEDED], DEBUG, 2));
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_every_postgres_script_is_in_the_tracking_table_when_migrations_run_then_the_tracking_table_still_names_both_scripts_in_order()
+ {
+    let (outcome, _first_run) = postgres::run_the_migrations_a_second_time().await;
+    let rows =
+        postgres::read_the_tracking_rows(&outcome.connection_string, &outcome.database_name).await;
+    let filenames = filenames_of(&rows);
+    assert_eq!(
+        filenames,
+        [POSTGRES_FIRST_SCRIPT, POSTGRES_SECOND_SCRIPT],
+        "the tracking table should name {POSTGRES_FIRST_SCRIPT} and {POSTGRES_SECOND_SCRIPT} in order, and it names {filenames:?}"
+    );
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_every_postgres_script_is_in_the_tracking_table_when_migrations_run_then_every_tracking_row_keeps_the_stamp_of_the_first_run()
+ {
+    let (outcome, first_run) = postgres::run_the_migrations_a_second_time().await;
+    let rows =
+        postgres::read_the_tracking_rows(&outcome.connection_string, &outcome.database_name).await;
+    assert!(
+        !rows.is_empty()
+            && rows
+                .iter()
+                .all(|row| first_run.started_at <= row.executed_at
+                    && row.executed_at <= first_run.ended_at),
+        "every tracking row should be stamped during the first run, between {} and {}, and the rows are {rows:#?}",
+        first_run.started_at,
+        first_run.ended_at
+    );
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_every_postgres_script_is_in_the_tracking_table_when_migrations_run_then_the_table_of_the_first_script_still_exists()
+ {
+    let (outcome, _first_run) = postgres::run_the_migrations_a_second_time().await;
+    assert!(
+        postgres::table_exists(
+            &outcome.connection_string,
+            &outcome.database_name,
+            CUSTOMERS
+        )
+        .await,
+        "{CUSTOMERS} should have been created by {POSTGRES_FIRST_SCRIPT}, and it does not exist"
+    );
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_every_postgres_script_is_in_the_tracking_table_when_migrations_run_then_the_table_of_the_second_script_still_exists()
+ {
+    let (outcome, _first_run) = postgres::run_the_migrations_a_second_time().await;
+    assert!(
+        postgres::table_exists(
+            &outcome.connection_string,
+            &outcome.database_name,
+            DISTRIBUTORS
+        )
+        .await,
+        "{DISTRIBUTORS} should have been created by {POSTGRES_SECOND_SCRIPT}, and it does not exist"
+    );
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_every_postgres_script_is_in_the_tracking_table_when_migrations_run_then_the_table_of_the_excluded_script_does_not_exist()
+ {
+    let (outcome, _first_run) = postgres::run_the_migrations_a_second_time().await;
+    assert!(
+        !postgres::table_exists(&outcome.connection_string, &outcome.database_name, SCHOOLS).await,
+        "{SCHOOLS} should not exist because {POSTGRES_EXCLUDED_SCRIPT} was excluded, and it exists"
+    );
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_cancel_flag_is_set_and_there_is_no_postgres_database_when_migrations_run_then_the_run_succeeds()
+ {
+    let outcome = postgres::run_the_migrations_with_the_cancel_flag_set().await;
+    assert_eq!(
+        outcome.action.result,
+        Ok(()),
+        "the cancelled run should succeed, and it reports {:?}",
+        outcome.action.result
+    );
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_cancel_flag_is_set_and_there_is_no_postgres_database_when_migrations_run_then_the_log_warns_that_the_run_was_cancelled_from_the_outside()
+ {
+    let _outcome = postgres::run_the_migrations_with_the_cancel_flag_set().await;
+    logs_assert(|lines: &[&str]| {
+        check_a_log_line_holds(lines, &[CANCELLED_FROM_THE_OUTSIDE], WARN)
+    });
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_cancel_flag_is_set_and_there_is_no_postgres_database_when_migrations_run_then_the_database_is_not_created()
+ {
+    let outcome = postgres::run_the_migrations_with_the_cancel_flag_set().await;
+    assert!(
+        !postgres::database_exists(&outcome.connection_string, &outcome.database_name).await,
+        "the database should not be created, because the run was cancelled before any set-up ran, and it exists"
+    );
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_failing_postgres_script_when_migrations_run_then_the_run_reports_that_the_migration_process_failed()
+ {
+    let outcome = postgres::run_the_migrations_with_a_failing_script().await;
+    assert_eq!(
+        outcome.action.result,
+        Err(MIGRATION_FAILED.to_string()),
+        "the run should report {MIGRATION_FAILED:?}, and it reports {:?}",
+        outcome.action.result
+    );
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_failing_postgres_script_when_migrations_run_then_the_log_reports_the_failed_migration_process_as_an_error()
+ {
+    let _outcome = postgres::run_the_migrations_with_a_failing_script().await;
+    logs_assert(|lines: &[&str]| check_a_log_line_holds(lines, &[MIGRATION_FAILED], ERROR));
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_failing_postgres_script_when_migrations_run_then_the_log_reports_the_failing_script_as_an_error()
+ {
+    let _outcome = postgres::run_the_migrations_with_a_failing_script().await;
+    logs_assert(|lines: &[&str]| check_a_log_line_holds(lines, &[SCRIPT_FAILED], ERROR));
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_failing_postgres_script_when_migrations_run_then_the_log_warns_that_the_later_script_was_skipped()
+ {
+    let _outcome = postgres::run_the_migrations_with_a_failing_script().await;
+    logs_assert(|lines: &[&str]| check_a_log_line_holds(lines, &[SCRIPT_WAS_SKIPPED], WARN));
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_failing_postgres_script_when_migrations_run_then_the_tracking_table_names_only_the_good_script()
+ {
+    let outcome = postgres::run_the_migrations_with_a_failing_script().await;
+    let rows =
+        postgres::read_the_tracking_rows(&outcome.connection_string, &outcome.database_name).await;
+    let filenames = filenames_of(&rows);
+    const POSTGRES_GOOD_SCRIPT: &str = "20220101_001_GoodScriptp.sql";
+    assert_eq!(
+        filenames,
+        [POSTGRES_GOOD_SCRIPT],
+        "the tracking table should name only {POSTGRES_GOOD_SCRIPT}, and it names {filenames:?}"
+    );
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_failing_postgres_script_when_migrations_run_then_the_tracking_row_is_stamped_during_the_run()
+ {
+    let outcome = postgres::run_the_migrations_with_a_failing_script().await;
+    let rows =
+        postgres::read_the_tracking_rows(&outcome.connection_string, &outcome.database_name).await;
+    assert!(
+        !rows.is_empty()
+            && rows
+                .iter()
+                .all(|row| outcome.action.started_at <= row.executed_at
+                    && row.executed_at <= outcome.action.ended_at),
+        "every tracking row should be stamped during the run, between {} and {}, and the rows are {rows:#?}",
+        outcome.action.started_at,
+        outcome.action.ended_at
+    );
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_failing_postgres_script_when_migrations_run_then_the_tracking_row_carries_the_crate_version()
+ {
+    let outcome = postgres::run_the_migrations_with_a_failing_script().await;
+    let rows =
+        postgres::read_the_tracking_rows(&outcome.connection_string, &outcome.database_name).await;
+    assert!(
+        !rows.is_empty() && rows.iter().all(|row| row.version == CRATE_VERSION),
+        "every tracking row should carry the crate version {CRATE_VERSION}, and the rows are {rows:#?}"
+    );
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_failing_postgres_script_when_migrations_run_then_only_the_tracking_table_and_the_table_of_the_good_script_exist()
+ {
+    let outcome = postgres::run_the_migrations_with_a_failing_script().await;
+    let tables =
+        postgres::read_the_tables(&outcome.connection_string, &outcome.database_name).await;
     assert_eq!(
         tables,
-        vec!["dbmigrationsrun".to_string(), "good_table".to_string()],
-        "expected exactly the tracking table and good_table to exist — the broken script created nothing and the skipped script must not have run"
+        [POSTGRES_TRACKING_TABLE, "good_table"],
+        "the tables should be the tracking table and the table of the good script, because the broken script created nothing and the skipped script did not run, and they are {tables:?}"
     );
-    eprintln!("[5/{TOTAL}] END checking the tables - passed");
 }
 
 #[cfg(feature = "postgres")]
 #[tokio::test]
 #[traced_test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "each step of the test checks the database before and after the call, so the test reads top to bottom"
-)]
-async fn test_given_postgres_scripts_that_cannot_be_loaded_when_migrations_run_then_failure_is_reported()
+async fn given_postgres_scripts_directory_does_not_exist_when_migrations_run_then_the_run_reports_that_the_scripts_could_not_be_loaded()
  {
-    const LOAD_FAILURE: &str =
-        "One or more scripts could not be loaded, is the sequence patterns correct?";
-    const LEVEL: &str = " ERROR ";
-
-    // What it asserts.
-    // A new PostgreSQL container gets a database with a unique name and a scripts
-    // directory that does not exist. The database does not exist before the
-    // delete. The delete succeeds, and the database still does not exist after
-    // it. The migrations run.
-    // The run fails with "One or more scripts could not be loaded, is the
-    // sequence patterns correct?", logged at ERROR, logs "migration process
-    // executed with errors" at ERROR, and logs no "script was run". The database
-    // exists, its only table is dbmigrationsrun, and the tracking table is empty.
-    const TOTAL: u8 = 5;
-
-    eprintln!("[1/{TOTAL}] BEGIN starting the postgres container");
-    let (_container, connection_string) = postgres::start_the_container().await;
-    let database_name = {
-        let nanos = match SystemTime::now().duration_since(UNIX_EPOCH) {
-            Ok(duration) => duration.subsec_nanos(),
-            Err(error) => panic!("the clock should be after the epoch, and it is not: {error:?}"),
-        };
-        format!("testpostgres{}{nanos}", std::process::id())
-    };
-    let migration_configuration = match MigrationConfiguration::new(
-        connection_string.as_str(),
-        database_name.as_str(),
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/postgres")
-            .join("does_not_exist"),
-        Vec::<String>::new(),
-    ) {
-        Ok(value) => value,
-        Err(error) => panic!("invalid migration configuration: {error:?}"),
-    };
-    eprintln!("[1/{TOTAL}] END starting the postgres container - passed");
-
-    eprintln!("[2/{TOTAL}] BEGIN deleting the database");
-    let existing_8 = {
-        let options = match PgConnectOptions::from_str(&connection_string) {
-            Ok(options) => options.database("postgres"),
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        let mut connection = match PgConnection::connect_with(&options).await {
-            Ok(connection) => connection,
-            Err(error) => panic!("postgres should accept a connection, and it does not: {error:?}"),
-        };
-        let found: Option<i32> =
-            match sqlx::query_scalar("SELECT 1 FROM pg_database WHERE datname = $1")
-                .bind(&database_name)
-                .fetch_optional(&mut connection)
-                .await
-            {
-                Ok(found) => found,
-                Err(error) => panic!("pg_database should be readable, and it is not: {error:?}"),
-            };
-        found.is_some()
-    };
-    assert!(
-        !existing_8,
-        "expected the database to not exist before the delete"
-    );
-    match try_delete_database_if_exists(DatabaseKind::Postgresql, &migration_configuration).await {
-        Ok(value) => value,
-        Err(error) => panic!("expected DeleteDatabaseIfExistAsync to succeed: {error:?}"),
-    }
-    let existing_9 = {
-        let options = match PgConnectOptions::from_str(&connection_string) {
-            Ok(options) => options.database("postgres"),
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        let mut connection = match PgConnection::connect_with(&options).await {
-            Ok(connection) => connection,
-            Err(error) => panic!("postgres should accept a connection, and it does not: {error:?}"),
-        };
-        let found: Option<i32> =
-            match sqlx::query_scalar("SELECT 1 FROM pg_database WHERE datname = $1")
-                .bind(&database_name)
-                .fetch_optional(&mut connection)
-                .await
-            {
-                Ok(found) => found,
-                Err(error) => panic!("pg_database should be readable, and it is not: {error:?}"),
-            };
-        found.is_some()
-    };
-    assert!(
-        !existing_9,
-        "expected the database to not exist after the delete, before the run"
-    );
-    eprintln!("[2/{TOTAL}] END deleting the database - passed");
-
-    eprintln!("[3/{TOTAL}] BEGIN running the migrations");
-    let message = match try_apply_migrations(
-        DatabaseKind::Postgresql,
-        &migration_configuration,
-        &AtomicBool::new(false),
-    )
-    .await
-    {
-        Ok(()) => {
-            panic!("expected the migration run to report failure when the scripts cannot be loaded")
-        }
-        Err(error_kind) => error_kind.to_string(),
-    };
+    let outcome = postgres::run_the_migrations_with_a_missing_scripts_directory().await;
     assert_eq!(
-        message, LOAD_FAILURE,
-        "the run should report {LOAD_FAILURE}, and it reports {message}"
+        outcome.action.result,
+        Err(SCRIPTS_NOT_LOADED.to_string()),
+        "the run should report {SCRIPTS_NOT_LOADED:?}, and it reports {:?}",
+        outcome.action.result
     );
-    logs_assert(|lines: &[&str]| {
-        let expected: &str = &message;
-        let matching: Vec<&&str> = lines
-            .iter()
-            .filter(|line| line.contains(expected))
-            .collect();
-        if matching.iter().any(|line| line.contains(LEVEL)) {
-            Ok(())
-        } else {
-            Err(format!(
-                "the log should hold {expected:?} at ERROR, and it holds {matching:?}"
-            ))
-        }
-    });
-    logs_assert(|lines: &[&str]| {
-        const EXPECTED: &str = "migration process executed with errors";
-        const LEVEL: &str = " ERROR ";
-        let matching: Vec<&&str> = lines
-            .iter()
-            .filter(|line| line.contains(EXPECTED))
-            .collect();
-        if matching.iter().any(|line| line.contains(LEVEL)) {
-            Ok(())
-        } else {
-            Err(format!(
-                "the log should hold {EXPECTED:?} at ERROR, and it holds {matching:?}"
-            ))
-        }
-    });
-    assert!(
-        !logs_contain("script was run"),
-        "expected no script to run when the scripts could not be loaded"
-    );
-    eprintln!("[3/{TOTAL}] END running the migrations - passed");
+}
 
-    eprintln!("[4/{TOTAL}] BEGIN checking the database and its tables");
-    let existing_10 = {
-        let options = match PgConnectOptions::from_str(&connection_string) {
-            Ok(options) => options.database("postgres"),
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        let mut connection = match PgConnection::connect_with(&options).await {
-            Ok(connection) => connection,
-            Err(error) => panic!("postgres should accept a connection, and it does not: {error:?}"),
-        };
-        let found: Option<i32> =
-            match sqlx::query_scalar("SELECT 1 FROM pg_database WHERE datname = $1")
-                .bind(&database_name)
-                .fetch_optional(&mut connection)
-                .await
-            {
-                Ok(found) => found,
-                Err(error) => panic!("pg_database should be readable, and it is not: {error:?}"),
-            };
-        found.is_some()
-    };
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_postgres_scripts_directory_does_not_exist_when_migrations_run_then_the_log_reports_that_the_scripts_could_not_be_loaded_as_an_error()
+ {
+    let _outcome = postgres::run_the_migrations_with_a_missing_scripts_directory().await;
+    logs_assert(|lines: &[&str]| check_a_log_line_holds(lines, &[SCRIPTS_NOT_LOADED], ERROR));
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_postgres_scripts_directory_does_not_exist_when_migrations_run_then_the_log_reports_the_failed_migration_process_as_an_error()
+ {
+    let _outcome = postgres::run_the_migrations_with_a_missing_scripts_directory().await;
+    logs_assert(|lines: &[&str]| check_a_log_line_holds(lines, &[MIGRATION_FAILED], ERROR));
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_postgres_scripts_directory_does_not_exist_when_migrations_run_then_the_log_holds_no_script_that_was_run()
+ {
+    let _outcome = postgres::run_the_migrations_with_a_missing_scripts_directory().await;
     assert!(
-        existing_10,
-        "expected the database to exist, since it is created before scripts are loaded"
+        !logs_contain(SCRIPT_WAS_RUN),
+        "the log should not hold {SCRIPT_WAS_RUN:?}, and it does"
     );
-    let tables = {
-        let options = match PgConnectOptions::from_str(&connection_string) {
-            Ok(options) => options.database(&database_name),
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        let mut connection = match PgConnection::connect_with(&options).await {
-            Ok(connection) => connection,
-            Err(error) => panic!("postgres should accept a connection, and it does not: {error:?}"),
-        };
-        let rows = match sqlx::query(
-            "SELECT tablename FROM pg_catalog.pg_tables WHERE schemaname = 'public' ORDER BY tablename",
-        )
-        .fetch_all(&mut connection)
-        .await
-        {
-            Ok(rows) => rows,
-            Err(error) => panic!("pg_tables should be readable, and it is not: {error:?}"),
-        };
-        rows.into_iter()
-            .map(|row| row.get("tablename"))
-            .collect::<Vec<String>>()
-    };
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_postgres_scripts_directory_does_not_exist_when_migrations_run_then_the_database_exists()
+ {
+    let outcome = postgres::run_the_migrations_with_a_missing_scripts_directory().await;
+    assert!(
+        postgres::database_exists(&outcome.connection_string, &outcome.database_name).await,
+        "the database should exist, because it is created before the scripts are loaded, and it does not"
+    );
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_postgres_scripts_directory_does_not_exist_when_migrations_run_then_only_the_tracking_table_exists()
+ {
+    let outcome = postgres::run_the_migrations_with_a_missing_scripts_directory().await;
+    let tables =
+        postgres::read_the_tables(&outcome.connection_string, &outcome.database_name).await;
     assert_eq!(
         tables,
-        vec!["dbmigrationsrun".to_string()],
-        "expected only the tracking table — no migration script may have created anything"
+        [POSTGRES_TRACKING_TABLE],
+        "the tables should be only the tracking table, because no script ran, and they are {tables:?}"
     );
-    eprintln!("[4/{TOTAL}] END checking the database and its tables - passed");
+}
 
-    eprintln!("[5/{TOTAL}] BEGIN reading the tracking table");
-    let rows = {
-        let options = match PgConnectOptions::from_str(&connection_string) {
-            Ok(options) => options.database(&database_name),
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        let mut connection = match PgConnection::connect_with(&options).await {
-            Ok(connection) => connection,
-            Err(error) => panic!("postgres should accept a connection, and it does not: {error:?}"),
-        };
-        let rows = match sqlx::query(
-            "SELECT filename, executed_at, version FROM DbMigrationsRun ORDER BY id",
-        )
-        .fetch_all(&mut connection)
-        .await
-        {
-            Ok(rows) => rows,
-            Err(error) => panic!("the tracking table should be readable, and it is not: {error:?}"),
-        };
-        rows.into_iter()
-            .map(|row| {
-                (
-                    row.get::<String, _>("filename"),
-                    row.get::<OffsetDateTime, _>("executed_at"),
-                    row.get::<String, _>("version"),
-                )
-            })
-            .collect::<Vec<(String, OffsetDateTime, String)>>()
-    };
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_postgres_scripts_directory_does_not_exist_when_migrations_run_then_the_tracking_table_is_empty()
+ {
+    let outcome = postgres::run_the_migrations_with_a_missing_scripts_directory().await;
+    let rows =
+        postgres::read_the_tracking_rows(&outcome.connection_string, &outcome.database_name).await;
     assert!(
         rows.is_empty(),
-        "expected no tracking rows to have been written, got {rows:#?}"
+        "the tracking table should be empty, and it holds {rows:#?}"
     );
-    eprintln!("[5/{TOTAL}] END reading the tracking table - passed");
 }
 
 #[cfg(feature = "postgres")]
 #[tokio::test]
 #[traced_test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "each step of the test checks the database before and after the call, so the test reads top to bottom"
-)]
-async fn test_given_postgres_database_refuses_connections_when_migrations_run_then_tracking_table_failure_is_reported()
+async fn given_postgres_database_refuses_connections_when_migrations_run_then_the_run_reports_that_the_tracking_table_could_not_be_set_up()
  {
-    const LEVEL: &str = " ERROR ";
-
-    // What it asserts.
-    // A new PostgreSQL container gets a database with a unique name and the
-    // postgres fixture scripts. The database is created up front and set to refuse
-    // connections. Before the run, the database exists and refuses connections.
-    // The migrations run. The run fails with "setup versioning
-    // table executed with errors", logged at ERROR, logs "setup database executed
-    // successfully" at INFO and "migration process executed with errors" at ERROR,
-    // and logs neither "setup versioning table executed successfully" nor "script
-    // was run". The database still refuses connections after the run. After the
-    // database accepts connections again, dbmigrationsrun does not exist and the
-    // database has no tables at all.
-    const TOTAL: u8 = 4;
-    const VERSIONING_FAILURE: &str = "setup versioning table executed with errors";
-
-    eprintln!("[1/{TOTAL}] BEGIN starting the postgres container");
-    let (_container, connection_string) = postgres::start_the_container().await;
-    let database_name = {
-        let nanos = match SystemTime::now().duration_since(UNIX_EPOCH) {
-            Ok(duration) => duration.subsec_nanos(),
-            Err(error) => panic!("the clock should be after the epoch, and it is not: {error:?}"),
-        };
-        format!("testpostgres{}{nanos}", std::process::id())
-    };
-    let migration_configuration = match MigrationConfiguration::new(
-        connection_string.as_str(),
-        database_name.as_str(),
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/postgres")
-            .join("test_scripts"),
-        Vec::<String>::new(),
-    ) {
-        Ok(value) => value,
-        Err(error) => panic!("invalid migration configuration: {error:?}"),
-    };
-    eprintln!("[1/{TOTAL}] END starting the postgres container - passed");
-
-    eprintln!("[2/{TOTAL}] BEGIN creating a database that refuses connections");
-    postgres::create_the_database(&connection_string, &database_name).await;
-    postgres::set_whether_the_database_accepts_connections(
-        &connection_string,
-        &database_name,
-        false,
-    )
-    .await;
-    let existing_11 = {
-        let options = match PgConnectOptions::from_str(&connection_string) {
-            Ok(options) => options.database("postgres"),
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        let mut connection = match PgConnection::connect_with(&options).await {
-            Ok(connection) => connection,
-            Err(error) => panic!("postgres should accept a connection, and it does not: {error:?}"),
-        };
-        let found: Option<i32> =
-            match sqlx::query_scalar("SELECT 1 FROM pg_database WHERE datname = $1")
-                .bind(&database_name)
-                .fetch_optional(&mut connection)
-                .await
-            {
-                Ok(found) => found,
-                Err(error) => panic!("pg_database should be readable, and it is not: {error:?}"),
-            };
-        found.is_some()
-    };
-    assert!(existing_11, "expected the database to exist before the run");
-    let accepting_connections = {
-        let options = match PgConnectOptions::from_str(&connection_string) {
-            Ok(options) => options.database("postgres"),
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        let mut connection = match PgConnection::connect_with(&options).await {
-            Ok(connection) => connection,
-            Err(error) => panic!("postgres should accept a connection, and it does not: {error:?}"),
-        };
-        let accepting: Option<bool> =
-            match sqlx::query_scalar("SELECT datallowconn FROM pg_database WHERE datname = $1")
-                .bind(&database_name)
-                .fetch_optional(&mut connection)
-                .await
-            {
-                Ok(accepting) => accepting,
-                Err(error) => panic!("pg_database should be readable, and it is not: {error:?}"),
-            };
-        accepting.unwrap_or(false)
-    };
-    assert!(
-        !accepting_connections,
-        "expected the database to refuse connections before the run"
-    );
-    eprintln!("[2/{TOTAL}] END creating a database that refuses connections - passed");
-
-    eprintln!("[3/{TOTAL}] BEGIN running the migrations");
-    let message = match try_apply_migrations(
-        DatabaseKind::Postgresql,
-        &migration_configuration,
-        &AtomicBool::new(false),
-    )
-    .await
-    {
-        Ok(()) => panic!(
-            "expected the migration run to report failure when the tracking table cannot be created"
-        ),
-        Err(error_kind) => error_kind.to_string(),
-    };
+    let outcome = postgres::run_the_migrations_on_a_database_that_refuses_connections().await;
     assert_eq!(
-        message, VERSIONING_FAILURE,
-        "the run should report {}, and it reports {}",
-        "setup versioning table executed with errors", message
+        outcome.action.result,
+        Err(SETUP_TRACKING_TABLE_FAILED.to_string()),
+        "the run should report {SETUP_TRACKING_TABLE_FAILED:?}, and it reports {:?}",
+        outcome.action.result
     );
-    logs_assert(|lines: &[&str]| {
-        let expected: &str = &message;
-        let matching: Vec<&&str> = lines
-            .iter()
-            .filter(|line| line.contains(expected))
-            .collect();
-        if matching.iter().any(|line| line.contains(LEVEL)) {
-            Ok(())
-        } else {
-            Err(format!(
-                "the log should hold {expected:?} at ERROR, and it holds {matching:?}"
-            ))
-        }
-    });
-    logs_assert(|lines: &[&str]| {
-        const EXPECTED: &str = "setup database executed successfully";
-        const LEVEL: &str = " INFO ";
-        let matching: Vec<&&str> = lines
-            .iter()
-            .filter(|line| line.contains(EXPECTED))
-            .collect();
-        if matching.iter().any(|line| line.contains(LEVEL)) {
-            Ok(())
-        } else {
-            Err(format!(
-                "the log should hold {EXPECTED:?} at INFO, and it holds {matching:?}"
-            ))
-        }
-    });
-    logs_assert(|lines: &[&str]| {
-        const EXPECTED: &str = "migration process executed with errors";
-        const LEVEL: &str = " ERROR ";
-        let matching: Vec<&&str> = lines
-            .iter()
-            .filter(|line| line.contains(EXPECTED))
-            .collect();
-        if matching.iter().any(|line| line.contains(LEVEL)) {
-            Ok(())
-        } else {
-            Err(format!(
-                "the log should hold {EXPECTED:?} at ERROR, and it holds {matching:?}"
-            ))
-        }
-    });
-    assert!(
-        !logs_contain("setup versioning table executed successfully"),
-        "expected the versioning-table step to not report success"
-    );
-    assert!(
-        !logs_contain("script was run"),
-        "expected no script to run when the tracking table could not be created"
-    );
-    let accepting_connections_2 = {
-        let options = match PgConnectOptions::from_str(&connection_string) {
-            Ok(options) => options.database("postgres"),
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        let mut connection = match PgConnection::connect_with(&options).await {
-            Ok(connection) => connection,
-            Err(error) => panic!("postgres should accept a connection, and it does not: {error:?}"),
-        };
-        let accepting: Option<bool> =
-            match sqlx::query_scalar("SELECT datallowconn FROM pg_database WHERE datname = $1")
-                .bind(&database_name)
-                .fetch_optional(&mut connection)
-                .await
-            {
-                Ok(accepting) => accepting,
-                Err(error) => panic!("pg_database should be readable, and it is not: {error:?}"),
-            };
-        accepting.unwrap_or(false)
-    };
-    assert!(
-        !accepting_connections_2,
-        "expected the database to still refuse connections after the run"
-    );
-    eprintln!("[3/{TOTAL}] END running the migrations - passed");
+}
 
-    eprintln!("[4/{TOTAL}] BEGIN checking the tables");
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_postgres_database_refuses_connections_when_migrations_run_then_the_log_reports_that_the_tracking_table_could_not_be_set_up_as_an_error()
+ {
+    let _outcome = postgres::run_the_migrations_on_a_database_that_refuses_connections().await;
+    logs_assert(|lines: &[&str]| {
+        check_a_log_line_holds(lines, &[SETUP_TRACKING_TABLE_FAILED], ERROR)
+    });
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_postgres_database_refuses_connections_when_migrations_run_then_the_log_holds_that_the_database_is_set_up()
+ {
+    let _outcome = postgres::run_the_migrations_on_a_database_that_refuses_connections().await;
+    logs_assert(|lines: &[&str]| check_a_log_line_holds(lines, &[SETUP_DATABASE_SUCCEEDED], DEBUG));
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_postgres_database_refuses_connections_when_migrations_run_then_the_log_reports_the_failed_migration_process_as_an_error()
+ {
+    let _outcome = postgres::run_the_migrations_on_a_database_that_refuses_connections().await;
+    logs_assert(|lines: &[&str]| check_a_log_line_holds(lines, &[MIGRATION_FAILED], ERROR));
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_postgres_database_refuses_connections_when_migrations_run_then_the_log_holds_no_successful_tracking_table_set_up()
+ {
+    let _outcome = postgres::run_the_migrations_on_a_database_that_refuses_connections().await;
+    assert!(
+        !logs_contain(SETUP_TRACKING_TABLE_SUCCEEDED),
+        "the log should not hold {SETUP_TRACKING_TABLE_SUCCEEDED:?}, and it does"
+    );
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_postgres_database_refuses_connections_when_migrations_run_then_the_log_holds_no_script_that_was_run()
+ {
+    let _outcome = postgres::run_the_migrations_on_a_database_that_refuses_connections().await;
+    assert!(
+        !logs_contain(SCRIPT_WAS_RUN),
+        "the log should not hold {SCRIPT_WAS_RUN:?}, and it does"
+    );
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_postgres_database_refuses_connections_when_migrations_run_then_the_database_still_refuses_connections()
+ {
+    let outcome = postgres::run_the_migrations_on_a_database_that_refuses_connections().await;
+    assert!(
+        !postgres::database_accepts_connections(&outcome.connection_string, &outcome.database_name)
+            .await,
+        "the database should still refuse connections after the run, and it accepts them"
+    );
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_postgres_database_refuses_connections_when_migrations_run_then_the_tracking_table_does_not_exist()
+ {
+    let outcome = postgres::run_the_migrations_on_a_database_that_refuses_connections().await;
     postgres::set_whether_the_database_accepts_connections(
-        &connection_string,
-        &database_name,
+        &outcome.connection_string,
+        &outcome.database_name,
         true,
     )
     .await;
-    let table_existing_4 = {
-        let options = match PgConnectOptions::from_str(&connection_string) {
-            Ok(options) => options.database(&database_name),
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        let mut connection = match PgConnection::connect_with(&options).await {
-            Ok(connection) => connection,
-            Err(error) => panic!("postgres should accept a connection, and it does not: {error:?}"),
-        };
-        let regclass: Option<String> = match sqlx::query_scalar("SELECT to_regclass($1)::text")
-            .bind("dbmigrationsrun")
-            .fetch_one(&mut connection)
-            .await
-        {
-            Ok(regclass) => regclass,
-            Err(error) => panic!("to_regclass should answer, and it does not: {error:?}"),
-        };
-        regclass.is_some()
-    };
     assert!(
-        !table_existing_4,
-        "expected the tracking table to not exist"
-    );
-    let tables = {
-        let options = match PgConnectOptions::from_str(&connection_string) {
-            Ok(options) => options.database(&database_name),
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        let mut connection = match PgConnection::connect_with(&options).await {
-            Ok(connection) => connection,
-            Err(error) => panic!("postgres should accept a connection, and it does not: {error:?}"),
-        };
-        let rows = match sqlx::query(
-            "SELECT tablename FROM pg_catalog.pg_tables WHERE schemaname = 'public' ORDER BY tablename",
+        !postgres::table_exists(
+            &outcome.connection_string,
+            &outcome.database_name,
+            POSTGRES_TRACKING_TABLE
         )
-        .fetch_all(&mut connection)
-        .await
-        {
-            Ok(rows) => rows,
-            Err(error) => panic!("pg_tables should be readable, and it is not: {error:?}"),
-        };
-        rows.into_iter()
-            .map(|row| row.get("tablename"))
-            .collect::<Vec<String>>()
-    };
-    assert!(
-        tables.is_empty(),
-        "expected no tables at all — no tracking table and no script ran, got {tables:?}"
+        .await,
+        "the tracking table should not exist, and it does"
     );
-    eprintln!("[4/{TOTAL}] END checking the tables - passed");
 }
 
 #[cfg(feature = "postgres")]
 #[tokio::test]
 #[traced_test]
-async fn test_given_no_postgres_database_when_delete_runs_then_nothing_changes() {
-    // What it asserts.
-    // A new PostgreSQL container gets a database name that no database has. The
-    // database does not exist before the delete. The delete succeeds, logs
-    // "DeleteDatabaseIfExistAsync has executed" at INFO, and logs no
-    // "DeleteDatabaseIfExistAsync executed with error". The database still does
-    // not exist afterwards.
-    const TOTAL: u8 = 3;
-
-    eprintln!("[1/{TOTAL}] BEGIN starting the postgres container");
-    let (_container, connection_string) = postgres::start_the_container().await;
-    let database_name = {
-        let nanos = match SystemTime::now().duration_since(UNIX_EPOCH) {
-            Ok(duration) => duration.subsec_nanos(),
-            Err(error) => panic!("the clock should be after the epoch, and it is not: {error:?}"),
-        };
-        format!("testpostgres{}{nanos}", std::process::id())
-    };
-    let migration_configuration = match MigrationConfiguration::new(
-        connection_string.as_str(),
-        database_name.as_str(),
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/postgres")
-            .join("test_scripts"),
-        Vec::<String>::new(),
-    ) {
-        Ok(value) => value,
-        Err(error) => panic!("invalid migration configuration: {error:?}"),
-    };
-    let existing_12 = {
-        let options = match PgConnectOptions::from_str(&connection_string) {
-            Ok(options) => options.database("postgres"),
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        let mut connection = match PgConnection::connect_with(&options).await {
-            Ok(connection) => connection,
-            Err(error) => panic!("postgres should accept a connection, and it does not: {error:?}"),
-        };
-        let found: Option<i32> =
-            match sqlx::query_scalar("SELECT 1 FROM pg_database WHERE datname = $1")
-                .bind(&database_name)
-                .fetch_optional(&mut connection)
-                .await
-            {
-                Ok(found) => found,
-                Err(error) => panic!("pg_database should be readable, and it is not: {error:?}"),
-            };
-        found.is_some()
-    };
-    assert!(
-        !existing_12,
-        "expected the database to not exist before the delete"
-    );
-    eprintln!("[1/{TOTAL}] END starting the postgres container - passed");
-
-    eprintln!("[2/{TOTAL}] BEGIN deleting the database");
-    match try_delete_database_if_exists(DatabaseKind::Postgresql, &migration_configuration).await {
-        Ok(value) => value,
-        Err(error) => {
-            panic!("expected deleting a database that does not exist to be a no-op: {error:?}")
-        }
-    }
-    logs_assert(|lines: &[&str]| {
-        const EXPECTED: &str = "DeleteDatabaseIfExistAsync has executed";
-        const LEVEL: &str = " INFO ";
-        let matching: Vec<&&str> = lines
-            .iter()
-            .filter(|line| line.contains(EXPECTED))
-            .collect();
-        if matching.iter().any(|line| line.contains(LEVEL)) {
-            Ok(())
-        } else {
-            Err(format!(
-                "the log should hold {EXPECTED:?} at INFO, and it holds {matching:?}"
-            ))
-        }
-    });
-    assert!(
-        !logs_contain("DeleteDatabaseIfExistAsync executed with error"),
-        "expected no error to be logged when there was nothing to delete"
-    );
-    eprintln!("[2/{TOTAL}] END deleting the database - passed");
-
-    eprintln!("[3/{TOTAL}] BEGIN checking the database");
-    let existing_13 = {
-        let options = match PgConnectOptions::from_str(&connection_string) {
-            Ok(options) => options.database("postgres"),
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        let mut connection = match PgConnection::connect_with(&options).await {
-            Ok(connection) => connection,
-            Err(error) => panic!("postgres should accept a connection, and it does not: {error:?}"),
-        };
-        let found: Option<i32> =
-            match sqlx::query_scalar("SELECT 1 FROM pg_database WHERE datname = $1")
-                .bind(&database_name)
-                .fetch_optional(&mut connection)
-                .await
-            {
-                Ok(found) => found,
-                Err(error) => panic!("pg_database should be readable, and it is not: {error:?}"),
-            };
-        found.is_some()
-    };
-    assert!(
-        !existing_13,
-        "expected the database to still not exist afterwards"
-    );
-    eprintln!("[3/{TOTAL}] END checking the database - passed");
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test]
-#[traced_test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "each step of the test checks the database before and after the call, so the test reads top to bottom"
-)]
-async fn test_given_postgres_database_with_data_when_migrations_run_then_its_data_is_kept() {
-    // What it asserts.
-    // A new PostgreSQL container gets a database with a unique name, created up
-    // front with a marker_table in it, and the postgres fixture scripts. Before
-    // the run, the database and marker_table exist, and dbmigrationsrun does not.
-    // The migrations run and succeed, log "setup database executed successfully" and
-    // "migration process executed successfully" at INFO, and log no "setup
-    // database executed with errors". The marker_table still exists, and the
-    // tracking table holds three rows: 20211230_001_DoStuffScript.sql,
-    // 20211230_002_Script2p.sql and 20211231_001_Script1p.sql, in that order.
-    const TOTAL: u8 = 4;
-
-    eprintln!("[1/{TOTAL}] BEGIN starting the postgres container");
-    let (_container, connection_string) = postgres::start_the_container().await;
-    let database_name = {
-        let nanos = match SystemTime::now().duration_since(UNIX_EPOCH) {
-            Ok(duration) => duration.subsec_nanos(),
-            Err(error) => panic!("the clock should be after the epoch, and it is not: {error:?}"),
-        };
-        format!("testpostgres{}{nanos}", std::process::id())
-    };
-    let migration_configuration = match MigrationConfiguration::new(
-        connection_string.as_str(),
-        database_name.as_str(),
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/postgres")
-            .join("test_scripts"),
-        Vec::<String>::new(),
-    ) {
-        Ok(value) => value,
-        Err(error) => panic!("invalid migration configuration: {error:?}"),
-    };
-    eprintln!("[1/{TOTAL}] END starting the postgres container - passed");
-
-    eprintln!("[2/{TOTAL}] BEGIN creating the database with a marker table");
-    postgres::create_the_database(&connection_string, &database_name).await;
-    postgres::execute_in_the_database(
-        &connection_string,
-        &database_name,
-        "CREATE TABLE marker_table (id integer PRIMARY KEY)",
+async fn given_postgres_database_refuses_connections_when_migrations_run_then_no_table_exists() {
+    let outcome = postgres::run_the_migrations_on_a_database_that_refuses_connections().await;
+    postgres::set_whether_the_database_accepts_connections(
+        &outcome.connection_string,
+        &outcome.database_name,
+        true,
     )
     .await;
-    let existing_14 = {
-        let options = match PgConnectOptions::from_str(&connection_string) {
-            Ok(options) => options.database("postgres"),
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        let mut connection = match PgConnection::connect_with(&options).await {
-            Ok(connection) => connection,
-            Err(error) => panic!("postgres should accept a connection, and it does not: {error:?}"),
-        };
-        let found: Option<i32> =
-            match sqlx::query_scalar("SELECT 1 FROM pg_database WHERE datname = $1")
-                .bind(&database_name)
-                .fetch_optional(&mut connection)
-                .await
-            {
-                Ok(found) => found,
-                Err(error) => panic!("pg_database should be readable, and it is not: {error:?}"),
-            };
-        found.is_some()
-    };
+    let tables =
+        postgres::read_the_tables(&outcome.connection_string, &outcome.database_name).await;
     assert!(
-        existing_14,
-        "expected the database to exist before the migration run"
+        tables.is_empty(),
+        "no table should exist, because the tracking table was not created and no script ran, and they are {tables:?}"
     );
-    let table_existing_5 = {
-        let options = match PgConnectOptions::from_str(&connection_string) {
-            Ok(options) => options.database(&database_name),
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        let mut connection = match PgConnection::connect_with(&options).await {
-            Ok(connection) => connection,
-            Err(error) => panic!("postgres should accept a connection, and it does not: {error:?}"),
-        };
-        let regclass: Option<String> = match sqlx::query_scalar("SELECT to_regclass($1)::text")
-            .bind("marker_table")
-            .fetch_one(&mut connection)
-            .await
-        {
-            Ok(regclass) => regclass,
-            Err(error) => panic!("to_regclass should answer, and it does not: {error:?}"),
-        };
-        regclass.is_some()
-    };
-    assert!(
-        table_existing_5,
-        "expected the marker table to exist before the run"
-    );
-    let table_existing_6 = {
-        let options = match PgConnectOptions::from_str(&connection_string) {
-            Ok(options) => options.database(&database_name),
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        let mut connection = match PgConnection::connect_with(&options).await {
-            Ok(connection) => connection,
-            Err(error) => panic!("postgres should accept a connection, and it does not: {error:?}"),
-        };
-        let regclass: Option<String> = match sqlx::query_scalar("SELECT to_regclass($1)::text")
-            .bind("dbmigrationsrun")
-            .fetch_one(&mut connection)
-            .await
-        {
-            Ok(regclass) => regclass,
-            Err(error) => panic!("to_regclass should answer, and it does not: {error:?}"),
-        };
-        regclass.is_some()
-    };
-    assert!(
-        !table_existing_6,
-        "expected no tracking table before the run"
-    );
-    eprintln!("[2/{TOTAL}] END creating the database with a marker table - passed");
+}
 
-    eprintln!("[3/{TOTAL}] BEGIN running the migrations");
-    match try_apply_migrations(
-        DatabaseKind::Postgresql,
-        &migration_configuration,
-        &AtomicBool::new(false),
-    )
-    .await
-    {
-        Ok(value) => value,
-        Err(error) => panic!(
-            "expected the migration run to succeed against an already existing database: {error:?}"
-        ),
-    }
-    logs_assert(|lines: &[&str]| {
-        const EXPECTED: &str = "setup database executed successfully";
-        const LEVEL: &str = " INFO ";
-        let matching: Vec<&&str> = lines
-            .iter()
-            .filter(|line| line.contains(EXPECTED))
-            .collect();
-        if matching.iter().any(|line| line.contains(LEVEL)) {
-            Ok(())
-        } else {
-            Err(format!(
-                "the log should hold {EXPECTED:?} at INFO, and it holds {matching:?}"
-            ))
-        }
-    });
-    logs_assert(|lines: &[&str]| {
-        const EXPECTED: &str = "migration process executed successfully";
-        const LEVEL: &str = " INFO ";
-        let matching: Vec<&&str> = lines
-            .iter()
-            .filter(|line| line.contains(EXPECTED))
-            .collect();
-        if matching.iter().any(|line| line.contains(LEVEL)) {
-            Ok(())
-        } else {
-            Err(format!(
-                "the log should hold {EXPECTED:?} at INFO, and it holds {matching:?}"
-            ))
-        }
-    });
-    assert!(
-        !logs_contain("setup database executed with errors"),
-        "expected no error for a database that was already there"
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_there_is_no_postgres_database_when_delete_runs_then_the_delete_succeeds() {
+    let outcome = postgres::delete_a_database_that_does_not_exist().await;
+    assert_eq!(
+        outcome.action.result,
+        Ok(()),
+        "the delete should succeed, and it reports {:?}",
+        outcome.action.result
     );
-    eprintln!("[3/{TOTAL}] END running the migrations - passed");
+}
 
-    eprintln!("[4/{TOTAL}] BEGIN checking the marker table and the tracking table");
-    let table_existing_7 = {
-        let options = match PgConnectOptions::from_str(&connection_string) {
-            Ok(options) => options.database(&database_name),
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        let mut connection = match PgConnection::connect_with(&options).await {
-            Ok(connection) => connection,
-            Err(error) => panic!("postgres should accept a connection, and it does not: {error:?}"),
-        };
-        let regclass: Option<String> = match sqlx::query_scalar("SELECT to_regclass($1)::text")
-            .bind("marker_table")
-            .fetch_one(&mut connection)
-            .await
-        {
-            Ok(regclass) => regclass,
-            Err(error) => panic!("to_regclass should answer, and it does not: {error:?}"),
-        };
-        regclass.is_some()
-    };
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_there_is_no_postgres_database_when_delete_runs_then_the_log_holds_that_the_delete_has_executed()
+ {
+    let _outcome = postgres::delete_a_database_that_does_not_exist().await;
+    logs_assert(|lines: &[&str]| check_a_log_line_holds(lines, &[DELETE_SUCCEEDED], DEBUG));
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_there_is_no_postgres_database_when_delete_runs_then_the_log_holds_no_delete_error() {
+    let _outcome = postgres::delete_a_database_that_does_not_exist().await;
     assert!(
-        table_existing_7,
-        "expected the pre-existing table to survive — the database must not be recreated"
+        !logs_contain(DELETE_FAILED),
+        "the log should not hold {DELETE_FAILED:?}, and it does"
     );
-    let rows = {
-        let options = match PgConnectOptions::from_str(&connection_string) {
-            Ok(options) => options.database(&database_name),
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        let mut connection = match PgConnection::connect_with(&options).await {
-            Ok(connection) => connection,
-            Err(error) => panic!("postgres should accept a connection, and it does not: {error:?}"),
-        };
-        let rows = match sqlx::query(
-            "SELECT filename, executed_at, version FROM DbMigrationsRun ORDER BY id",
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_there_is_no_postgres_database_when_delete_runs_then_the_database_still_does_not_exist()
+ {
+    let outcome = postgres::delete_a_database_that_does_not_exist().await;
+    assert!(
+        !postgres::database_exists(&outcome.connection_string, &outcome.database_name).await,
+        "the database should still not exist after the delete, and it exists"
+    );
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_postgres_database_with_data_when_migrations_run_then_the_run_succeeds() {
+    let outcome = postgres::run_the_migrations_on_a_database_with_data().await;
+    assert_eq!(
+        outcome.action.result,
+        Ok(()),
+        "the run against an existing database should succeed, and it reports {:?}",
+        outcome.action.result
+    );
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_postgres_database_with_data_when_migrations_run_then_the_log_holds_that_the_database_is_set_up()
+ {
+    let _outcome = postgres::run_the_migrations_on_a_database_with_data().await;
+    logs_assert(|lines: &[&str]| check_a_log_line_holds(lines, &[SETUP_DATABASE_SUCCEEDED], DEBUG));
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_postgres_database_with_data_when_migrations_run_then_the_log_holds_that_the_migration_process_succeeded()
+ {
+    let _outcome = postgres::run_the_migrations_on_a_database_with_data().await;
+    logs_assert(|lines: &[&str]| check_a_log_line_holds(lines, &[MIGRATION_SUCCEEDED], DEBUG));
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_postgres_database_with_data_when_migrations_run_then_the_log_holds_no_database_set_up_error()
+ {
+    let _outcome = postgres::run_the_migrations_on_a_database_with_data().await;
+    assert!(
+        !logs_contain(SETUP_DATABASE_FAILED),
+        "the log should not hold {SETUP_DATABASE_FAILED:?}, and it does"
+    );
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_postgres_database_with_data_when_migrations_run_then_its_data_is_kept() {
+    let outcome = postgres::run_the_migrations_on_a_database_with_data().await;
+    assert!(
+        postgres::table_exists(
+            &outcome.connection_string,
+            &outcome.database_name,
+            MARKER_TABLE
         )
-        .fetch_all(&mut connection)
-        .await
-        {
-            Ok(rows) => rows,
-            Err(error) => panic!("the tracking table should be readable, and it is not: {error:?}"),
-        };
-        rows.into_iter()
-            .map(|row| {
-                (
-                    row.get::<String, _>("filename"),
-                    row.get::<OffsetDateTime, _>("executed_at"),
-                    row.get::<String, _>("version"),
-                )
-            })
-            .collect::<Vec<(String, OffsetDateTime, String)>>()
-    };
-    let filenames: Vec<&str> = rows
-        .iter()
-        .map(|tracking_row| tracking_row.0.as_str())
-        .collect();
+        .await,
+        "the table that was there before the run should be kept, because the database must not be created again, and it is gone"
+    );
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_postgres_database_with_data_when_migrations_run_then_the_tracking_table_names_all_three_scripts_in_order()
+ {
+    let outcome = postgres::run_the_migrations_on_a_database_with_data().await;
+    let rows =
+        postgres::read_the_tracking_rows(&outcome.connection_string, &outcome.database_name).await;
+    let filenames = filenames_of(&rows);
     assert_eq!(
         filenames,
         [
-            "20211230_001_DoStuffScript.sql",
-            "20211230_002_Script2p.sql",
-            "20211231_001_Script1p.sql",
+            POSTGRES_EXCLUDED_SCRIPT,
+            POSTGRES_FIRST_SCRIPT,
+            POSTGRES_SECOND_SCRIPT
         ],
-        "expected all three fixture scripts to be tracked in order, got {rows:#?}"
+        "the tracking table should name {POSTGRES_EXCLUDED_SCRIPT}, {POSTGRES_FIRST_SCRIPT} and {POSTGRES_SECOND_SCRIPT} in order, and it names {filenames:?}"
     );
-    eprintln!("[4/{TOTAL}] END checking the marker table and the tracking table - passed");
 }
 
 #[cfg(feature = "postgres")]
 #[tokio::test]
 #[traced_test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "each step of the test checks the database before and after the call, so the test reads top to bottom"
-)]
-async fn test_given_postgres_connection_string_with_a_database_and_a_query_when_migrations_run_then_every_script_is_applied()
+async fn given_postgres_connection_string_with_a_database_and_a_query_when_delete_runs_then_the_delete_succeeds()
  {
-    // What it asserts.
-    // A new PostgreSQL container gets a connection string that ends in
-    // /postgres?sslmode=disable, a database with a unique name, and the
-    // postgres fixture scripts with 20211230_001_DoStuffScript.sql excluded.
-    // The database does not exist before the delete. The delete succeeds,
-    // and the database still does not exist after it. The migrations run
-    // and succeed, and log "migration process executed successfully" at
-    // INFO. The tracking table holds 20211230_002_Script2p.sql and
-    // 20211231_001_Script1p.sql, in that order.
-    const TOTAL: u8 = 4;
-
-    eprintln!("[1/{TOTAL}] BEGIN starting the postgres container");
-    let (_container, connection_string) = postgres::start_the_container().await;
-    eprintln!("[1/{TOTAL}] END starting the postgres container - passed");
-
-    eprintln!("[2/{TOTAL}] BEGIN deleting the database");
-    let database_name = {
-        let nanos = match SystemTime::now().duration_since(UNIX_EPOCH) {
-            Ok(duration) => duration.subsec_nanos(),
-            Err(error) => panic!("the clock should be after the epoch, and it is not: {error:?}"),
-        };
-        format!("testpostgres{}{nanos}", std::process::id())
-    };
-    let existing_15 = {
-        let options = match PgConnectOptions::from_str(&connection_string) {
-            Ok(options) => options.database("postgres"),
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        let mut connection = match PgConnection::connect_with(&options).await {
-            Ok(connection) => connection,
-            Err(error) => panic!("postgres should accept a connection, and it does not: {error:?}"),
-        };
-        let found: Option<i32> =
-            match sqlx::query_scalar("SELECT 1 FROM pg_database WHERE datname = $1")
-                .bind(&database_name)
-                .fetch_optional(&mut connection)
-                .await
-            {
-                Ok(found) => found,
-                Err(error) => panic!("pg_database should be readable, and it is not: {error:?}"),
-            };
-        found.is_some()
-    };
-    assert!(
-        !existing_15,
-        "expected the database to not exist before the delete"
+    let outcome = postgres::delete_with_a_database_and_a_query_in_the_connection_string().await;
+    assert_eq!(
+        outcome.action.result,
+        Ok(()),
+        "the delete should succeed, and it reports {:?}",
+        outcome.action.result
     );
-    let migration_configuration = match MigrationConfiguration::new(
-        format!("{connection_string}/postgres?sslmode=disable"),
-        database_name.as_str(),
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/postgres")
-            .join("test_scripts"),
-        ["20211230_001_DoStuffScript.sql".to_string()],
-    ) {
-        Ok(value) => value,
-        Err(error) => panic!("invalid migration configuration: {error:?}"),
-    };
-    match try_delete_database_if_exists(DatabaseKind::Postgresql, &migration_configuration).await {
-        Ok(value) => value,
-        Err(error) => panic!(
-            "expected the delete to succeed with a database and a query in the connection string: {error:?}"
-        ),
-    }
-    let existing_16 = {
-        let options = match PgConnectOptions::from_str(&connection_string) {
-            Ok(options) => options.database("postgres"),
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        let mut connection = match PgConnection::connect_with(&options).await {
-            Ok(connection) => connection,
-            Err(error) => panic!("postgres should accept a connection, and it does not: {error:?}"),
-        };
-        let found: Option<i32> =
-            match sqlx::query_scalar("SELECT 1 FROM pg_database WHERE datname = $1")
-                .bind(&database_name)
-                .fetch_optional(&mut connection)
-                .await
-            {
-                Ok(found) => found,
-                Err(error) => panic!("pg_database should be readable, and it is not: {error:?}"),
-            };
-        found.is_some()
-    };
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_postgres_connection_string_with_a_database_and_a_query_when_delete_runs_then_the_database_still_does_not_exist()
+ {
+    let outcome = postgres::delete_with_a_database_and_a_query_in_the_connection_string().await;
     assert!(
-        !existing_16,
-        "expected the database to not exist after the delete, before the run"
+        !postgres::database_exists(&outcome.connection_string, &outcome.database_name).await,
+        "the database should still not exist after the delete, and it exists"
     );
-    eprintln!("[2/{TOTAL}] END deleting the database - passed");
+}
 
-    eprintln!("[3/{TOTAL}] BEGIN running the migrations");
-    match try_apply_migrations(
-        DatabaseKind::Postgresql,
-        &migration_configuration,
-        &AtomicBool::new(false),
-    )
-    .await
-    {
-        Ok(value) => value,
-        Err(error) => panic!(
-            "expected the migration run to succeed with a database and a query in the connection string: {error:?}"
-        ),
-    }
-    logs_assert(|lines: &[&str]| {
-        const EXPECTED: &str = "migration process executed successfully";
-        const LEVEL: &str = " INFO ";
-        let matching: Vec<&&str> = lines
-            .iter()
-            .filter(|line| line.contains(EXPECTED))
-            .collect();
-        if matching.iter().any(|line| line.contains(LEVEL)) {
-            Ok(())
-        } else {
-            Err(format!(
-                "the log should hold {EXPECTED:?} at INFO, and it holds {matching:?}"
-            ))
-        }
-    });
-    eprintln!("[3/{TOTAL}] END running the migrations - passed");
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_postgres_connection_string_with_a_database_and_a_query_when_migrations_run_then_the_run_succeeds()
+ {
+    let outcome =
+        postgres::run_the_migrations_with_a_database_and_a_query_in_the_connection_string().await;
+    assert_eq!(
+        outcome.action.result,
+        Ok(()),
+        "the run should succeed, and it reports {:?}",
+        outcome.action.result
+    );
+}
 
-    eprintln!("[4/{TOTAL}] BEGIN reading the tracking table");
-    let rows = {
-        let options = match PgConnectOptions::from_str(&connection_string) {
-            Ok(options) => options.database(&database_name),
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        let mut connection = match PgConnection::connect_with(&options).await {
-            Ok(connection) => connection,
-            Err(error) => panic!("postgres should accept a connection, and it does not: {error:?}"),
-        };
-        let rows = match sqlx::query(
-            "SELECT filename, executed_at, version FROM DbMigrationsRun ORDER BY id",
-        )
-        .fetch_all(&mut connection)
-        .await
-        {
-            Ok(rows) => rows,
-            Err(error) => panic!("the tracking table should be readable, and it is not: {error:?}"),
-        };
-        rows.into_iter()
-            .map(|row| {
-                (
-                    row.get::<String, _>("filename"),
-                    row.get::<OffsetDateTime, _>("executed_at"),
-                    row.get::<String, _>("version"),
-                )
-            })
-            .collect::<Vec<(String, OffsetDateTime, String)>>()
-    };
-    let filenames: Vec<&str> = rows
-        .iter()
-        .map(|tracking_row| tracking_row.0.as_str())
-        .collect();
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_postgres_connection_string_with_a_database_and_a_query_when_migrations_run_then_the_log_holds_that_the_migration_process_succeeded()
+ {
+    let _outcome =
+        postgres::run_the_migrations_with_a_database_and_a_query_in_the_connection_string().await;
+    logs_assert(|lines: &[&str]| check_a_log_line_holds(lines, &[MIGRATION_SUCCEEDED], DEBUG));
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_postgres_connection_string_with_a_database_and_a_query_when_migrations_run_then_the_tracking_table_names_both_scripts_in_order()
+ {
+    let outcome =
+        postgres::run_the_migrations_with_a_database_and_a_query_in_the_connection_string().await;
+    let rows =
+        postgres::read_the_tracking_rows(&outcome.connection_string, &outcome.database_name).await;
+    let filenames = filenames_of(&rows);
     assert_eq!(
         filenames,
-        ["20211230_002_Script2p.sql", "20211231_001_Script1p.sql"],
-        "expected both scripts to be tracked in order, got {rows:#?}"
+        [POSTGRES_FIRST_SCRIPT, POSTGRES_SECOND_SCRIPT],
+        "the tracking table should name {POSTGRES_FIRST_SCRIPT} and {POSTGRES_SECOND_SCRIPT} in order, and it names {filenames:?}"
     );
-    eprintln!("[4/{TOTAL}] END reading the tracking table - passed");
 }
 
 #[cfg(feature = "postgres")]
 #[tokio::test]
 #[traced_test]
-async fn test_given_postgres_server_that_does_not_answer_when_delete_runs_then_failure_is_reported()
+async fn given_postgres_server_that_does_not_answer_when_delete_runs_then_the_delete_reports_its_failure()
+ {
+    let report = postgres::delete_on_a_server_that_does_not_answer().await;
+    assert_eq!(
+        report.result,
+        Err(DELETE_FAILED.to_string()),
+        "the delete should report {DELETE_FAILED:?}, and it reports {:?}",
+        report.result
+    );
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_postgres_server_that_does_not_answer_when_delete_runs_then_the_log_reports_the_delete_failure_as_an_error()
+ {
+    let _report = postgres::delete_on_a_server_that_does_not_answer().await;
+    logs_assert(|lines: &[&str]| check_a_log_line_holds(lines, &[DELETE_FAILED], ERROR));
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_postgres_server_that_does_not_answer_when_delete_runs_then_the_log_holds_no_successful_delete()
+ {
+    let _report = postgres::delete_on_a_server_that_does_not_answer().await;
+    assert!(
+        !logs_contain(DELETE_SUCCEEDED),
+        "the log should not hold {DELETE_SUCCEEDED:?}, and it does"
+    );
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_postgres_server_that_does_not_answer_when_migrations_run_then_the_run_reports_that_the_database_could_not_be_set_up()
+ {
+    let report = postgres::run_the_migrations_on_a_server_that_does_not_answer().await;
+    assert_eq!(
+        report.result,
+        Err(SETUP_DATABASE_FAILED.to_string()),
+        "the run should report {SETUP_DATABASE_FAILED:?}, and it reports {:?}",
+        report.result
+    );
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_postgres_server_that_does_not_answer_when_migrations_run_then_the_log_reports_that_the_database_could_not_be_set_up_as_an_error()
+ {
+    let _report = postgres::run_the_migrations_on_a_server_that_does_not_answer().await;
+    logs_assert(|lines: &[&str]| check_a_log_line_holds(lines, &[SETUP_DATABASE_FAILED], ERROR));
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_postgres_server_that_does_not_answer_when_migrations_run_then_the_log_reports_the_failed_migration_process_as_an_error()
+ {
+    let _report = postgres::run_the_migrations_on_a_server_that_does_not_answer().await;
+    logs_assert(|lines: &[&str]| check_a_log_line_holds(lines, &[MIGRATION_FAILED], ERROR));
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_postgres_server_that_does_not_answer_when_migrations_run_then_the_log_holds_no_successful_database_set_up()
+ {
+    let _report = postgres::run_the_migrations_on_a_server_that_does_not_answer().await;
+    assert!(
+        !logs_contain(SETUP_DATABASE_SUCCEEDED),
+        "the log should not hold {SETUP_DATABASE_SUCCEEDED:?}, and it does"
+    );
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_postgres_server_that_does_not_answer_when_migrations_run_then_the_log_holds_no_script_that_was_run()
+ {
+    let _report = postgres::run_the_migrations_on_a_server_that_does_not_answer().await;
+    assert!(
+        !logs_contain(SCRIPT_WAS_RUN),
+        "the log should not hold {SCRIPT_WAS_RUN:?}, and it does"
+    );
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_postgres_scripts_directory_with_a_folder_when_migrations_run_then_the_run_succeeds()
 {
-    const LEVEL: &str = " ERROR ";
-
-    // What it asserts.
-    // No server answers on 127.0.0.1 port 1 before the delete. The
-    // connection string points at that port. The delete fails with
-    // "DeleteDatabaseIfExistAsync executed with error", logged at ERROR, and
-    // logs no "DeleteDatabaseIfExistAsync has executed".
-    const TOTAL: u8 = 2;
-    const DELETE_FAILURE: &str = "DeleteDatabaseIfExistAsync executed with error";
-
-    eprintln!("[1/{TOTAL}] BEGIN checking that no server answers on 127.0.0.1:1");
-    assert!(
-        std::net::TcpStream::connect("127.0.0.1:1").is_err(),
-        "expected no server to answer on 127.0.0.1:1"
-    );
-    eprintln!("[1/{TOTAL}] END checking that no server answers on 127.0.0.1:1 - passed");
-
-    eprintln!("[2/{TOTAL}] BEGIN deleting the database");
-    let migration_configuration = match MigrationConfiguration::new(
-        "postgres://postgres:postgres@127.0.0.1:1",
-        "testpostgres",
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/postgres")
-            .join("test_scripts"),
-        Vec::<String>::new(),
-    ) {
-        Ok(value) => value,
-        Err(error) => panic!("invalid migration configuration: {error:?}"),
-    };
-    let message =
-        match try_delete_database_if_exists(DatabaseKind::Postgresql, &migration_configuration)
-            .await
-        {
-            Ok(()) => panic!("expected the delete to fail when no server answers"),
-            Err(error_kind) => error_kind.to_string(),
-        };
+    let outcome = postgres::run_the_migrations_with_a_folder_in_the_scripts_directory().await;
     assert_eq!(
-        message, DELETE_FAILURE,
-        "the run should report {}, and it reports {}",
-        "DeleteDatabaseIfExistAsync executed with error", message
+        outcome.action.result,
+        Ok(()),
+        "the run should succeed, and it reports {:?}",
+        outcome.action.result
     );
-    logs_assert(|lines: &[&str]| {
-        let expected: &str = &message;
-        let matching: Vec<&&str> = lines
-            .iter()
-            .filter(|line| line.contains(expected))
-            .collect();
-        if matching.iter().any(|line| line.contains(LEVEL)) {
-            Ok(())
-        } else {
-            Err(format!(
-                "the log should hold {expected:?} at ERROR, and it holds {matching:?}"
-            ))
-        }
-    });
-    assert!(
-        !logs_contain("DeleteDatabaseIfExistAsync has executed"),
-        "expected no success line when the delete failed"
-    );
-    eprintln!("[2/{TOTAL}] END deleting the database - passed");
 }
 
 #[cfg(feature = "postgres")]
 #[tokio::test]
 #[traced_test]
-async fn test_given_postgres_server_that_does_not_answer_when_migrations_run_then_setup_failure_is_reported()
+async fn given_postgres_scripts_directory_with_a_folder_when_migrations_run_then_the_log_holds_that_the_migration_process_succeeded()
  {
-    const LEVEL: &str = " ERROR ";
-
-    // What it asserts.
-    // No server answers on 127.0.0.1 port 1 before the run. The connection
-    // string points at that port. The migrations run. The run fails with
-    // "setup database executed with errors", logged at ERROR, logs
-    // "migration process executed with errors" at ERROR, and logs neither
-    // "setup database executed successfully" nor "script was run".
-    const TOTAL: u8 = 2;
-    const SETUP_FAILURE: &str = "setup database executed with errors";
-
-    eprintln!("[1/{TOTAL}] BEGIN checking that no server answers on 127.0.0.1:1");
-    assert!(
-        std::net::TcpStream::connect("127.0.0.1:1").is_err(),
-        "expected no server to answer on 127.0.0.1:1"
-    );
-    eprintln!("[1/{TOTAL}] END checking that no server answers on 127.0.0.1:1 - passed");
-
-    eprintln!("[2/{TOTAL}] BEGIN running the migrations");
-    let migration_configuration = match MigrationConfiguration::new(
-        "postgres://postgres:postgres@127.0.0.1:1",
-        "testpostgres",
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/postgres")
-            .join("test_scripts"),
-        Vec::<String>::new(),
-    ) {
-        Ok(value) => value,
-        Err(error) => panic!("invalid migration configuration: {error:?}"),
-    };
-    let message = match try_apply_migrations(
-        DatabaseKind::Postgresql,
-        &migration_configuration,
-        &AtomicBool::new(false),
-    )
-    .await
-    {
-        Ok(()) => panic!("expected the run to fail when no server answers"),
-        Err(error_kind) => error_kind.to_string(),
-    };
-    assert_eq!(
-        message, SETUP_FAILURE,
-        "the run should report {}, and it reports {}",
-        "setup database executed with errors", message
-    );
-    logs_assert(|lines: &[&str]| {
-        let expected: &str = &message;
-        let matching: Vec<&&str> = lines
-            .iter()
-            .filter(|line| line.contains(expected))
-            .collect();
-        if matching.iter().any(|line| line.contains(LEVEL)) {
-            Ok(())
-        } else {
-            Err(format!(
-                "the log should hold {expected:?} at ERROR, and it holds {matching:?}"
-            ))
-        }
-    });
-    logs_assert(|lines: &[&str]| {
-        const EXPECTED: &str = "migration process executed with errors";
-        const LEVEL: &str = " ERROR ";
-        let matching: Vec<&&str> = lines
-            .iter()
-            .filter(|line| line.contains(EXPECTED))
-            .collect();
-        if matching.iter().any(|line| line.contains(LEVEL)) {
-            Ok(())
-        } else {
-            Err(format!(
-                "the log should hold {EXPECTED:?} at ERROR, and it holds {matching:?}"
-            ))
-        }
-    });
-    assert!(
-        !logs_contain("setup database executed successfully"),
-        "expected no success line for the database set-up"
-    );
-    assert!(!logs_contain("script was run"), "expected no script to run");
-    eprintln!("[2/{TOTAL}] END running the migrations - passed");
+    let _outcome = postgres::run_the_migrations_with_a_folder_in_the_scripts_directory().await;
+    logs_assert(|lines: &[&str]| check_a_log_line_holds(lines, &[MIGRATION_SUCCEEDED], DEBUG));
 }
 
 #[cfg(feature = "postgres")]
 #[tokio::test]
 #[traced_test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "each step of the test checks the database before and after the call, so the test reads top to bottom"
-)]
-async fn test_given_postgres_scripts_directory_with_a_folder_when_migrations_run_then_the_folder_is_skipped()
+async fn given_postgres_scripts_directory_with_a_folder_when_migrations_run_then_the_tracking_table_names_only_the_script()
  {
-    // What it asserts.
-    // A new PostgreSQL container gets a database with a unique name and a
-    // scripts directory that holds one script and the folder notes. The
-    // database does not exist before the run. The migrations run and
-    // succeed, and log "migration process executed successfully" at INFO.
-    // The tracking table holds exactly 20220401_001_FolderScriptp.sql, and
-    // folder_table exists.
-    const TOTAL: u8 = 3;
-
-    eprintln!("[1/{TOTAL}] BEGIN starting the postgres container");
-    let (_container, connection_string) = postgres::start_the_container().await;
-    eprintln!("[1/{TOTAL}] END starting the postgres container - passed");
-
-    eprintln!("[2/{TOTAL}] BEGIN running the migrations");
-    let database_name = {
-        let nanos = match SystemTime::now().duration_since(UNIX_EPOCH) {
-            Ok(duration) => duration.subsec_nanos(),
-            Err(error) => panic!("the clock should be after the epoch, and it is not: {error:?}"),
-        };
-        format!("testpostgres{}{nanos}", std::process::id())
-    };
-    let existing_17 = {
-        let options = match PgConnectOptions::from_str(&connection_string) {
-            Ok(options) => options.database("postgres"),
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        let mut connection = match PgConnection::connect_with(&options).await {
-            Ok(connection) => connection,
-            Err(error) => panic!("postgres should accept a connection, and it does not: {error:?}"),
-        };
-        let found: Option<i32> =
-            match sqlx::query_scalar("SELECT 1 FROM pg_database WHERE datname = $1")
-                .bind(&database_name)
-                .fetch_optional(&mut connection)
-                .await
-            {
-                Ok(found) => found,
-                Err(error) => panic!("pg_database should be readable, and it is not: {error:?}"),
-            };
-        found.is_some()
-    };
-    assert!(
-        !existing_17,
-        "expected the database to not exist before the run"
-    );
-    let migration_configuration = match MigrationConfiguration::new(
-        connection_string.as_str(),
-        database_name.as_str(),
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/postgres")
-            .join("test_scripts_with_folder"),
-        Vec::<String>::new(),
-    ) {
-        Ok(value) => value,
-        Err(error) => panic!("invalid migration configuration: {error:?}"),
-    };
-    match try_apply_migrations(
-        DatabaseKind::Postgresql,
-        &migration_configuration,
-        &AtomicBool::new(false),
-    )
-    .await
-    {
-        Ok(value) => value,
-        Err(error) => panic!("expected the run to succeed and skip the folder: {error:?}"),
-    }
-    logs_assert(|lines: &[&str]| {
-        const EXPECTED: &str = "migration process executed successfully";
-        const LEVEL: &str = " INFO ";
-        let matching: Vec<&&str> = lines
-            .iter()
-            .filter(|line| line.contains(EXPECTED))
-            .collect();
-        if matching.iter().any(|line| line.contains(LEVEL)) {
-            Ok(())
-        } else {
-            Err(format!(
-                "the log should hold {EXPECTED:?} at INFO, and it holds {matching:?}"
-            ))
-        }
-    });
-    eprintln!("[2/{TOTAL}] END running the migrations - passed");
-
-    eprintln!("[3/{TOTAL}] BEGIN reading the tracking table and the tables");
-    let rows = {
-        let options = match PgConnectOptions::from_str(&connection_string) {
-            Ok(options) => options.database(&database_name),
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        let mut connection = match PgConnection::connect_with(&options).await {
-            Ok(connection) => connection,
-            Err(error) => panic!("postgres should accept a connection, and it does not: {error:?}"),
-        };
-        let rows = match sqlx::query(
-            "SELECT filename, executed_at, version FROM DbMigrationsRun ORDER BY id",
-        )
-        .fetch_all(&mut connection)
-        .await
-        {
-            Ok(rows) => rows,
-            Err(error) => panic!("the tracking table should be readable, and it is not: {error:?}"),
-        };
-        rows.into_iter()
-            .map(|row| {
-                (
-                    row.get::<String, _>("filename"),
-                    row.get::<OffsetDateTime, _>("executed_at"),
-                    row.get::<String, _>("version"),
-                )
-            })
-            .collect::<Vec<(String, OffsetDateTime, String)>>()
-    };
-    let filenames: Vec<&str> = rows
-        .iter()
-        .map(|tracking_row| tracking_row.0.as_str())
-        .collect();
+    let outcome = postgres::run_the_migrations_with_a_folder_in_the_scripts_directory().await;
+    let rows =
+        postgres::read_the_tracking_rows(&outcome.connection_string, &outcome.database_name).await;
+    let filenames = filenames_of(&rows);
+    const FOLDER_SCRIPT: &str = "20220401_001_FolderScriptp.sql";
     assert_eq!(
         filenames,
-        ["20220401_001_FolderScriptp.sql"],
-        "expected only the script to be tracked, not the folder, got {rows:#?}"
+        [FOLDER_SCRIPT],
+        "the tracking table should name only {FOLDER_SCRIPT}, not the folder, and it names {filenames:?}"
     );
-    let table_existing_8 = {
-        let options = match PgConnectOptions::from_str(&connection_string) {
-            Ok(options) => options.database(&database_name),
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        let mut connection = match PgConnection::connect_with(&options).await {
-            Ok(connection) => connection,
-            Err(error) => panic!("postgres should accept a connection, and it does not: {error:?}"),
-        };
-        let regclass: Option<String> = match sqlx::query_scalar("SELECT to_regclass($1)::text")
-            .bind("folder_table")
-            .fetch_one(&mut connection)
-            .await
-        {
-            Ok(regclass) => regclass,
-            Err(error) => panic!("to_regclass should answer, and it does not: {error:?}"),
-        };
-        regclass.is_some()
-    };
-    assert!(
-        table_existing_8,
-        "expected folder_table to have been created by the script"
-    );
-    eprintln!("[3/{TOTAL}] END reading the tracking table and the tables - passed");
 }
 
 #[cfg(feature = "postgres")]
 #[tokio::test]
 #[traced_test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "each step of the test checks the database before and after the call, so the test reads top to bottom"
-)]
-async fn test_given_slow_first_postgres_script_when_the_run_is_cancelled_during_it_then_later_scripts_do_not_run()
+async fn given_postgres_scripts_directory_with_a_folder_when_migrations_run_then_the_table_of_the_script_exists()
  {
-    // What it asserts.
-    // A new PostgreSQL container gets a database with a unique name and the
-    // cancel fixtures: a slow first script and a later script. The database
-    // does not exist before the run. The migrations run, and the cancel flag
-    // is set while PostgreSQL runs the pg_sleep of the first script. The run
-    // returns success, logs "migration process was canceled" at WARN, and
-    // logs no "canceled from the outside". The tracking table holds exactly
-    // 20220201_001_SlowScriptp.sql. slow_table exists, and later_table does
-    // not.
-    const TOTAL: u8 = 4;
-
-    eprintln!("[1/{TOTAL}] BEGIN starting the postgres container");
-    let (_container, connection_string) = postgres::start_the_container().await;
-    eprintln!("[1/{TOTAL}] END starting the postgres container - passed");
-
-    eprintln!("[2/{TOTAL}] BEGIN running the migrations and cancelling during the first script");
-    let database_name = {
-        let nanos = match SystemTime::now().duration_since(UNIX_EPOCH) {
-            Ok(duration) => duration.subsec_nanos(),
-            Err(error) => panic!("the clock should be after the epoch, and it is not: {error:?}"),
-        };
-        format!("testpostgres{}{nanos}", std::process::id())
-    };
-    let existing_18 = {
-        let options = match PgConnectOptions::from_str(&connection_string) {
-            Ok(options) => options.database("postgres"),
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        let mut connection = match PgConnection::connect_with(&options).await {
-            Ok(connection) => connection,
-            Err(error) => panic!("postgres should accept a connection, and it does not: {error:?}"),
-        };
-        let found: Option<i32> =
-            match sqlx::query_scalar("SELECT 1 FROM pg_database WHERE datname = $1")
-                .bind(&database_name)
-                .fetch_optional(&mut connection)
-                .await
-            {
-                Ok(found) => found,
-                Err(error) => panic!("pg_database should be readable, and it is not: {error:?}"),
-            };
-        found.is_some()
-    };
+    let outcome = postgres::run_the_migrations_with_a_folder_in_the_scripts_directory().await;
+    const FOLDER_TABLE: &str = "folder_table";
     assert!(
-        !existing_18,
-        "expected the database to not exist before the run"
-    );
-    let migration_configuration = match MigrationConfiguration::new(
-        connection_string.as_str(),
-        database_name.as_str(),
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/postgres")
-            .join("test_scripts_cancel"),
-        Vec::<String>::new(),
-    ) {
-        Ok(value) => value,
-        Err(error) => panic!("invalid migration configuration: {error:?}"),
-    };
-    let is_cancelled = AtomicBool::new(false);
-    let run = try_apply_migrations(
-        DatabaseKind::Postgresql,
-        &migration_configuration,
-        &is_cancelled,
-    );
-    let cancel = async {
-        let mut tries = 0_u32;
-        while !{
-            let options = match PgConnectOptions::from_str(&connection_string) {
-                Ok(options) => options.database("postgres"),
-                Err(error) => {
-                    panic!("the connection string should be valid, and it is not: {error:?}")
-                }
-            };
-            let mut connection = match PgConnection::connect_with(&options).await {
-                Ok(connection) => connection,
-                Err(error) => {
-                    panic!("postgres should accept a connection, and it does not: {error:?}")
-                }
-            };
-            let running: i64 = match sqlx::query_scalar(
-            "SELECT count(*) FROM pg_stat_activity WHERE query LIKE $1 AND pid <> pg_backend_pid()",
+        postgres::table_exists(
+            &outcome.connection_string,
+            &outcome.database_name,
+            FOLDER_TABLE
         )
-        .bind(format!("%{}%", "pg_sleep"))
-        .fetch_one(&mut connection)
-        .await
-        {
-            Ok(running) => running,
-            Err(error) => panic!("pg_stat_activity should be readable, and it is not: {error:?}"),
-        };
-            running > 0
-        } {
-            tries += 1;
-            assert!(tries < 200, "expected the slow script to start within 10 s");
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-        is_cancelled.store(true, Ordering::SeqCst);
-    };
-    let (result, ()) = tokio::join!(run, cancel);
-    match result {
-        Ok(value) => value,
-        Err(error) => {
-            panic!("expected a run cancelled between scripts to report success: {error:?}")
-        }
-    }
-    logs_assert(|lines: &[&str]| {
-        const EXPECTED: &str = "migration process was canceled";
-        const LEVEL: &str = " WARN ";
-        let matching: Vec<&&str> = lines
-            .iter()
-            .filter(|line| line.contains(EXPECTED))
-            .collect();
-        if matching.iter().any(|line| line.contains(LEVEL)) {
-            Ok(())
-        } else {
-            Err(format!(
-                "the log should hold {EXPECTED:?} at WARN, and it holds {matching:?}"
-            ))
-        }
-    });
-    assert!(
-        !logs_contain("canceled from the outside"),
-        "expected the cancel between scripts, not before the start"
+        .await,
+        "{FOLDER_TABLE} should have been created by the script, and it does not exist"
     );
-    eprintln!(
-        "[2/{TOTAL}] END running the migrations and cancelling during the first script - passed"
-    );
+}
 
-    eprintln!("[3/{TOTAL}] BEGIN reading the tracking table");
-    let rows = {
-        let options = match PgConnectOptions::from_str(&connection_string) {
-            Ok(options) => options.database(&database_name),
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        let mut connection = match PgConnection::connect_with(&options).await {
-            Ok(connection) => connection,
-            Err(error) => panic!("postgres should accept a connection, and it does not: {error:?}"),
-        };
-        let rows = match sqlx::query(
-            "SELECT filename, executed_at, version FROM DbMigrationsRun ORDER BY id",
-        )
-        .fetch_all(&mut connection)
-        .await
-        {
-            Ok(rows) => rows,
-            Err(error) => panic!("the tracking table should be readable, and it is not: {error:?}"),
-        };
-        rows.into_iter()
-            .map(|row| {
-                (
-                    row.get::<String, _>("filename"),
-                    row.get::<OffsetDateTime, _>("executed_at"),
-                    row.get::<String, _>("version"),
-                )
-            })
-            .collect::<Vec<(String, OffsetDateTime, String)>>()
-    };
-    let filenames: Vec<&str> = rows
-        .iter()
-        .map(|tracking_row| tracking_row.0.as_str())
-        .collect();
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_slow_first_postgres_script_when_the_run_is_cancelled_during_it_then_the_run_succeeds()
+ {
+    let outcome = postgres::cancel_the_run_during_the_slow_first_script().await;
+    assert_eq!(
+        outcome.action.result,
+        Ok(()),
+        "the run cancelled between scripts should succeed, and it reports {:?}",
+        outcome.action.result
+    );
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_slow_first_postgres_script_when_the_run_is_cancelled_during_it_then_the_log_warns_that_the_run_was_cancelled()
+ {
+    let _outcome = postgres::cancel_the_run_during_the_slow_first_script().await;
+    logs_assert(|lines: &[&str]| check_a_log_line_holds(lines, &[CANCELLED], WARN));
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_slow_first_postgres_script_when_the_run_is_cancelled_during_it_then_the_log_holds_no_cancel_from_the_outside()
+ {
+    let _outcome = postgres::cancel_the_run_during_the_slow_first_script().await;
+    assert!(
+        !logs_contain(CANCELLED_FROM_THE_OUTSIDE),
+        "the log should not hold {CANCELLED_FROM_THE_OUTSIDE:?}, and it does"
+    );
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_slow_first_postgres_script_when_the_run_is_cancelled_during_it_then_the_tracking_table_names_only_the_slow_script()
+ {
+    let outcome = postgres::cancel_the_run_during_the_slow_first_script().await;
+    let rows =
+        postgres::read_the_tracking_rows(&outcome.connection_string, &outcome.database_name).await;
+    let filenames = filenames_of(&rows);
+    const POSTGRES_SLOW_SCRIPT: &str = "20220201_001_SlowScriptp.sql";
     assert_eq!(
         filenames,
-        ["20220201_001_SlowScriptp.sql"],
-        "expected only the slow script to be tracked, got {rows:#?}"
+        [POSTGRES_SLOW_SCRIPT],
+        "the tracking table should name only {POSTGRES_SLOW_SCRIPT}, and it names {filenames:?}"
     );
-    eprintln!("[3/{TOTAL}] END reading the tracking table - passed");
-
-    eprintln!("[4/{TOTAL}] BEGIN checking the tables");
-    let table_existing_9 = {
-        let options = match PgConnectOptions::from_str(&connection_string) {
-            Ok(options) => options.database(&database_name),
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        let mut connection = match PgConnection::connect_with(&options).await {
-            Ok(connection) => connection,
-            Err(error) => panic!("postgres should accept a connection, and it does not: {error:?}"),
-        };
-        let regclass: Option<String> = match sqlx::query_scalar("SELECT to_regclass($1)::text")
-            .bind("slow_table")
-            .fetch_one(&mut connection)
-            .await
-        {
-            Ok(regclass) => regclass,
-            Err(error) => panic!("to_regclass should answer, and it does not: {error:?}"),
-        };
-        regclass.is_some()
-    };
-    assert!(
-        table_existing_9,
-        "expected slow_table to have been created by the slow script"
-    );
-    let table_existing_10 = {
-        let options = match PgConnectOptions::from_str(&connection_string) {
-            Ok(options) => options.database(&database_name),
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        let mut connection = match PgConnection::connect_with(&options).await {
-            Ok(connection) => connection,
-            Err(error) => panic!("postgres should accept a connection, and it does not: {error:?}"),
-        };
-        let regclass: Option<String> = match sqlx::query_scalar("SELECT to_regclass($1)::text")
-            .bind("later_table")
-            .fetch_one(&mut connection)
-            .await
-        {
-            Ok(regclass) => regclass,
-            Err(error) => panic!("to_regclass should answer, and it does not: {error:?}"),
-        };
-        regclass.is_some()
-    };
-    assert!(
-        !table_existing_10,
-        "expected later_table to not exist, because the run stopped before the later script"
-    );
-    eprintln!("[4/{TOTAL}] END checking the tables - passed");
 }
 
 #[cfg(feature = "postgres")]
 #[tokio::test]
 #[traced_test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "each step of the test checks the database before and after the call, so the test reads top to bottom"
-)]
-async fn test_given_postgres_script_that_is_not_utf8_when_migrations_run_then_failure_is_reported()
-{
-    const LOAD_FAILURE: &str =
-        "One or more scripts could not be loaded, is the sequence patterns correct?";
-    const LEVEL: &str = " ERROR ";
-
-    // What it asserts.
-    // A new PostgreSQL container gets a database with a unique name and a
-    // scripts directory whose one script holds the Latin-1 byte 0xE9. The
-    // database does not exist before the run. The migrations run. The run
-    // fails with "One or more scripts could not be loaded, is the sequence
-    // patterns correct?", logged at ERROR, and logs no "script was run". The
-    // tracking table is empty.
-    const TOTAL: u8 = 3;
-
-    eprintln!("[1/{TOTAL}] BEGIN starting the postgres container");
-    let (_container, connection_string) = postgres::start_the_container().await;
-    eprintln!("[1/{TOTAL}] END starting the postgres container - passed");
-
-    eprintln!("[2/{TOTAL}] BEGIN running the migrations");
-    let database_name = {
-        let nanos = match SystemTime::now().duration_since(UNIX_EPOCH) {
-            Ok(duration) => duration.subsec_nanos(),
-            Err(error) => panic!("the clock should be after the epoch, and it is not: {error:?}"),
-        };
-        format!("testpostgres{}{nanos}", std::process::id())
-    };
-    let existing_19 = {
-        let options = match PgConnectOptions::from_str(&connection_string) {
-            Ok(options) => options.database("postgres"),
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        let mut connection = match PgConnection::connect_with(&options).await {
-            Ok(connection) => connection,
-            Err(error) => panic!("postgres should accept a connection, and it does not: {error:?}"),
-        };
-        let found: Option<i32> =
-            match sqlx::query_scalar("SELECT 1 FROM pg_database WHERE datname = $1")
-                .bind(&database_name)
-                .fetch_optional(&mut connection)
-                .await
-            {
-                Ok(found) => found,
-                Err(error) => panic!("pg_database should be readable, and it is not: {error:?}"),
-            };
-        found.is_some()
-    };
+async fn given_slow_first_postgres_script_when_the_run_is_cancelled_during_it_then_the_table_of_the_slow_script_exists()
+ {
+    let outcome = postgres::cancel_the_run_during_the_slow_first_script().await;
     assert!(
-        !existing_19,
-        "expected the database to not exist before the run"
-    );
-    let migration_configuration = match MigrationConfiguration::new(
-        connection_string.as_str(),
-        database_name.as_str(),
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/postgres")
-            .join("test_scripts_not_utf8"),
-        Vec::<String>::new(),
-    ) {
-        Ok(value) => value,
-        Err(error) => panic!("invalid migration configuration: {error:?}"),
-    };
-    let message = match try_apply_migrations(
-        DatabaseKind::Postgresql,
-        &migration_configuration,
-        &AtomicBool::new(false),
-    )
-    .await
-    {
-        Ok(()) => panic!("expected the run to fail when a script is not UTF-8"),
-        Err(error_kind) => error_kind.to_string(),
-    };
-    assert_eq!(
-        message, LOAD_FAILURE,
-        "the run should report {LOAD_FAILURE}, and it reports {message}"
-    );
-    logs_assert(|lines: &[&str]| {
-        let expected: &str = &message;
-        let matching: Vec<&&str> = lines
-            .iter()
-            .filter(|line| line.contains(expected))
-            .collect();
-        if matching.iter().any(|line| line.contains(LEVEL)) {
-            Ok(())
-        } else {
-            Err(format!(
-                "the log should hold {expected:?} at ERROR, and it holds {matching:?}"
-            ))
-        }
-    });
-    assert!(
-        !logs_contain("script was run"),
-        "expected no script to run when a script could not be read"
-    );
-    eprintln!("[2/{TOTAL}] END running the migrations - passed");
-
-    eprintln!("[3/{TOTAL}] BEGIN reading the tracking table");
-    let rows = {
-        let options = match PgConnectOptions::from_str(&connection_string) {
-            Ok(options) => options.database(&database_name),
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        let mut connection = match PgConnection::connect_with(&options).await {
-            Ok(connection) => connection,
-            Err(error) => panic!("postgres should accept a connection, and it does not: {error:?}"),
-        };
-        let rows = match sqlx::query(
-            "SELECT filename, executed_at, version FROM DbMigrationsRun ORDER BY id",
+        postgres::table_exists(
+            &outcome.connection_string,
+            &outcome.database_name,
+            SLOW_TABLE
         )
-        .fetch_all(&mut connection)
-        .await
-        {
-            Ok(rows) => rows,
-            Err(error) => panic!("the tracking table should be readable, and it is not: {error:?}"),
-        };
-        rows.into_iter()
-            .map(|row| {
-                (
-                    row.get::<String, _>("filename"),
-                    row.get::<OffsetDateTime, _>("executed_at"),
-                    row.get::<String, _>("version"),
-                )
-            })
-            .collect::<Vec<(String, OffsetDateTime, String)>>()
-    };
-    assert!(rows.is_empty(), "expected no tracking rows, got {rows:#?}");
-    eprintln!("[3/{TOTAL}] END reading the tracking table - passed");
+        .await,
+        "{SLOW_TABLE} should have been created by the slow script, and it does not exist"
+    );
 }
 
-#[cfg(feature = "mssql")]
+#[cfg(feature = "postgres")]
 #[tokio::test]
 #[traced_test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "each step of the test checks the database before and after the call, so the test reads top to bottom"
-)]
-async fn test_given_empty_mssql_database_when_migrations_run_then_every_script_is_applied_and_tracked()
+async fn given_slow_first_postgres_script_when_the_run_is_cancelled_during_it_then_the_table_of_the_later_script_does_not_exist()
  {
-    // What it asserts.
-    // A new SQL Server container gets a database with a unique name, the mssql
-    // fixture scripts, and 20211230_001_CreateDB.sql excluded. The database does
-    // not exist before the delete. Deleting the database succeeds, logs
-    // "DeleteDatabaseIfExistAsync has executed" at INFO, and leaves no database,
-    // which is the state the run starts from. The migration run succeeds and
-    // logs "setup database executed
-    // successfully", "script was run", FIRST_SCRIPT,
-    // "20211231_001_Script1.sql" and "migration process executed successfully" at
-    // INFO. The tracking table holds exactly two rows: 20211230_002_Script2.sql
-    // first and 20211231_001_Script1.sql second. Each row has an executed_at
-    // between the time before and the time after the run, and the first row has
-    // the crate version. The tables bb and aa exist, and placeholder does not.
-    const TOTAL: u8 = 5;
-    const FIRST_SCRIPT: &str = "20211230_002_Script2.sql";
-    const SECOND_SCRIPT: &str = "20211231_001_Script1.sql";
-
-    eprintln!("[1/{TOTAL}] BEGIN starting the mssql container");
-    let (_container, connection_string) = mssql::start_the_container().await;
-    let database_name = {
-        let nanos = match SystemTime::now().duration_since(UNIX_EPOCH) {
-            Ok(duration) => duration.subsec_nanos(),
-            Err(error) => panic!("the clock should be after the epoch, and it is not: {error:?}"),
-        };
-        format!("testmssql{}{nanos}", std::process::id())
-    };
-    let migration_configuration = match MigrationConfiguration::new(
-        connection_string.as_str(),
-        database_name.as_str(),
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/mssql")
-            .join("test_scripts"),
-        ["20211230_001_CreateDB.sql".to_string()],
-    ) {
-        Ok(value) => value,
-        Err(error) => panic!("invalid migration configuration: {error:?}"),
-    };
-    eprintln!("[1/{TOTAL}] END starting the mssql container - passed");
-
-    eprintln!("[2/{TOTAL}] BEGIN deleting the database");
-    let existing_20 = {
-        let config = match Config::from_ado_string(&connection_string) {
-            Ok(config) => config,
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        let tcp = match TcpStream::connect(config.get_addr()).await {
-            Ok(tcp) => tcp,
-            Err(error) => panic!("mssql should accept a connection, and it does not: {error:?}"),
-        };
-        let mut client = match Client::connect(config, tcp.compat_write()).await {
-            Ok(client) => client,
-            Err(error) => panic!("mssql should start a tds session, and it does not: {error:?}"),
-        };
-        let mut query = Query::new("SELECT 1 FROM sys.databases WHERE name = @P1");
-        query.bind(&database_name);
-        let stream = match query.query(&mut client).await {
-            Ok(stream) => stream,
-            Err(error) => panic!("sys.databases should be readable, and it is not: {error:?}"),
-        };
-        let row = match stream.into_row().await {
-            Ok(row) => row,
-            Err(error) => panic!("the row should be collectable, and it is not: {error:?}"),
-        };
-        row.is_some()
-    };
+    let outcome = postgres::cancel_the_run_during_the_slow_first_script().await;
     assert!(
-        !existing_20,
-        "expected the database to not exist before the delete"
+        !postgres::table_exists(
+            &outcome.connection_string,
+            &outcome.database_name,
+            LATER_TABLE
+        )
+        .await,
+        "{LATER_TABLE} should not exist, because the run stopped before the later script, and it exists"
     );
-    match try_delete_database_if_exists(DatabaseKind::Mssql, &migration_configuration).await {
-        Ok(value) => value,
-        Err(error) => panic!("expected DeleteDatabaseIfExistAsync to succeed: {error:?}"),
-    }
-    logs_assert(|lines: &[&str]| {
-        const EXPECTED: &str = "DeleteDatabaseIfExistAsync has executed";
-        const LEVEL: &str = " INFO ";
-        let matching: Vec<&&str> = lines
-            .iter()
-            .filter(|line| line.contains(EXPECTED))
-            .collect();
-        if matching.iter().any(|line| line.contains(LEVEL)) {
-            Ok(())
-        } else {
-            Err(format!(
-                "the log should hold {EXPECTED:?} at INFO, and it holds {matching:?}"
-            ))
-        }
-    });
-    let existing_21 = {
-        let config = match Config::from_ado_string(&connection_string) {
-            Ok(config) => config,
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        let tcp = match TcpStream::connect(config.get_addr()).await {
-            Ok(tcp) => tcp,
-            Err(error) => panic!("mssql should accept a connection, and it does not: {error:?}"),
-        };
-        let mut client = match Client::connect(config, tcp.compat_write()).await {
-            Ok(client) => client,
-            Err(error) => panic!("mssql should start a tds session, and it does not: {error:?}"),
-        };
-        let mut query = Query::new("SELECT 1 FROM sys.databases WHERE name = @P1");
-        query.bind(&database_name);
-        let stream = match query.query(&mut client).await {
-            Ok(stream) => stream,
-            Err(error) => panic!("sys.databases should be readable, and it is not: {error:?}"),
-        };
-        let row = match stream.into_row().await {
-            Ok(row) => row,
-            Err(error) => panic!("the row should be collectable, and it is not: {error:?}"),
-        };
-        row.is_some()
-    };
-    assert!(
-        !existing_21,
-        "expected the database to not exist after the delete, before the run"
-    );
-    eprintln!("[2/{TOTAL}] END deleting the database - passed");
-
-    eprintln!("[3/{TOTAL}] BEGIN running the migrations");
-    let before = OffsetDateTime::now_utc();
-    match try_apply_migrations(
-        DatabaseKind::Mssql,
-        &migration_configuration,
-        &AtomicBool::new(false),
-    )
-    .await
-    {
-        Ok(value) => value,
-        Err(error) => panic!("expected the migration run to succeed: {error:?}"),
-    }
-    let after = OffsetDateTime::now_utc();
-    logs_assert(|lines: &[&str]| {
-        const EXPECTED: &str = "setup database executed successfully";
-        const LEVEL: &str = " INFO ";
-        let matching: Vec<&&str> = lines
-            .iter()
-            .filter(|line| line.contains(EXPECTED))
-            .collect();
-        if matching.iter().any(|line| line.contains(LEVEL)) {
-            Ok(())
-        } else {
-            Err(format!(
-                "the log should hold {EXPECTED:?} at INFO, and it holds {matching:?}"
-            ))
-        }
-    });
-    logs_assert(|lines: &[&str]| {
-        const EXPECTED: &str = "script was run";
-        const LEVEL: &str = " INFO ";
-        let matching: Vec<&&str> = lines
-            .iter()
-            .filter(|line| line.contains(EXPECTED))
-            .collect();
-        if matching.iter().any(|line| line.contains(LEVEL)) {
-            Ok(())
-        } else {
-            Err(format!(
-                "the log should hold {EXPECTED:?} at INFO, and it holds {matching:?}"
-            ))
-        }
-    });
-    logs_assert(|lines: &[&str]| {
-        const EXPECTED: &str = "20211230_002_Script2.sql";
-        const LEVEL: &str = " INFO ";
-        let matching: Vec<&&str> = lines
-            .iter()
-            .filter(|line| line.contains(EXPECTED))
-            .collect();
-        if matching.iter().any(|line| line.contains(LEVEL)) {
-            Ok(())
-        } else {
-            Err(format!(
-                "the log should hold {EXPECTED:?} at INFO, and it holds {matching:?}"
-            ))
-        }
-    });
-    logs_assert(|lines: &[&str]| {
-        const EXPECTED: &str = "20211231_001_Script1.sql";
-        const LEVEL: &str = " INFO ";
-        let matching: Vec<&&str> = lines
-            .iter()
-            .filter(|line| line.contains(EXPECTED))
-            .collect();
-        if matching.iter().any(|line| line.contains(LEVEL)) {
-            Ok(())
-        } else {
-            Err(format!(
-                "the log should hold {EXPECTED:?} at INFO, and it holds {matching:?}"
-            ))
-        }
-    });
-    logs_assert(|lines: &[&str]| {
-        const EXPECTED: &str = "migration process executed successfully";
-        const LEVEL: &str = " INFO ";
-        let matching: Vec<&&str> = lines
-            .iter()
-            .filter(|line| line.contains(EXPECTED))
-            .collect();
-        if matching.iter().any(|line| line.contains(LEVEL)) {
-            Ok(())
-        } else {
-            Err(format!(
-                "the log should hold {EXPECTED:?} at INFO, and it holds {matching:?}"
-            ))
-        }
-    });
-    eprintln!("[3/{TOTAL}] END running the migrations - passed");
-
-    eprintln!("[4/{TOTAL}] BEGIN reading the tracking table");
-    let rows = {
-        let mut config = match Config::from_ado_string(&connection_string) {
-            Ok(config) => config,
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        config.database(&database_name);
-        let tcp = match TcpStream::connect(config.get_addr()).await {
-            Ok(tcp) => tcp,
-            Err(error) => panic!("mssql should accept a connection, and it does not: {error:?}"),
-        };
-        let mut client = match Client::connect(config, tcp.compat_write()).await {
-            Ok(client) => client,
-            Err(error) => panic!("mssql should start a tds session, and it does not: {error:?}"),
-        };
-        let stream = match client
-            .simple_query("SELECT Filename, ExecutedAt, Version FROM DbMigrationsRun ORDER BY Id")
-            .await
-        {
-            Ok(stream) => stream,
-            Err(error) => panic!("the tracking table should be readable, and it is not: {error:?}"),
-        };
-        let rows = match stream.into_first_result().await {
-            Ok(rows) => rows,
-            Err(error) => {
-                panic!("the tracking rows should be collectable, and they are not: {error:?}")
-            }
-        };
-        let mut tracking_rows = Vec::with_capacity(rows.len());
-        for row in rows {
-            let Some(filename) = row.get::<&str, _>("Filename") else {
-                panic!("every tracking row should carry a Filename, and one does not");
-            };
-            let Some(executed_at) = row.get::<OffsetDateTime, _>("ExecutedAt") else {
-                panic!("every tracking row should carry an ExecutedAt, and one does not");
-            };
-            let Some(version) = row.get::<&str, _>("Version") else {
-                panic!("every tracking row should carry a Version, and one does not");
-            };
-            tracking_rows.push((filename.to_string(), executed_at, version.to_string()));
-        }
-        tracking_rows
-    };
-    let [first, second] = rows.as_slice() else {
-        panic!("expected exactly 2 tracking rows, got {rows:#?}");
-    };
-    assert_eq!(
-        first.0, FIRST_SCRIPT,
-        "the first tracking row should name {}, and it names {}",
-        "20211230_002_Script2.sql", first.0
-    );
-    assert!(
-        before <= first.1 && first.1 <= after,
-        "the first tracking row should be stamped between {} and {}, and it is stamped {}",
-        before,
-        after,
-        first.1
-    );
-    assert_eq!(
-        first.2,
-        env!("CARGO_PKG_VERSION"),
-        "the first tracking row should carry the crate version, and it carries {}",
-        first.2
-    );
-    assert_eq!(
-        second.0, SECOND_SCRIPT,
-        "the second tracking row should name {}, and it names {}",
-        "20211231_001_Script1.sql", second.0
-    );
-    assert!(
-        before <= second.1 && second.1 <= after,
-        "the second tracking row should be stamped between {} and {}, and it is stamped {}",
-        before,
-        after,
-        second.1
-    );
-    eprintln!("[4/{TOTAL}] END reading the tracking table - passed");
-
-    eprintln!("[5/{TOTAL}] BEGIN checking the tables");
-    let table_existing_11 = {
-        let mut config = match Config::from_ado_string(&connection_string) {
-            Ok(config) => config,
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        config.database(&database_name);
-        let tcp = match TcpStream::connect(config.get_addr()).await {
-            Ok(tcp) => tcp,
-            Err(error) => panic!("mssql should accept a connection, and it does not: {error:?}"),
-        };
-        let mut client = match Client::connect(config, tcp.compat_write()).await {
-            Ok(client) => client,
-            Err(error) => panic!("mssql should start a tds session, and it does not: {error:?}"),
-        };
-        let mut query = Query::new("SELECT 1 FROM sysobjects WHERE name = @P1 AND xtype = 'U'");
-        query.bind("bb");
-        let stream = match query.query(&mut client).await {
-            Ok(stream) => stream,
-            Err(error) => panic!("sysobjects should be readable, and it is not: {error:?}"),
-        };
-        let row = match stream.into_row().await {
-            Ok(row) => row,
-            Err(error) => panic!("the row should be collectable, and it is not: {error:?}"),
-        };
-        row.is_some()
-    };
-    assert!(
-        table_existing_11,
-        "expected table bb to have been created by 20211230_002_Script2.sql"
-    );
-    let table_existing_12 = {
-        let mut config = match Config::from_ado_string(&connection_string) {
-            Ok(config) => config,
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        config.database(&database_name);
-        let tcp = match TcpStream::connect(config.get_addr()).await {
-            Ok(tcp) => tcp,
-            Err(error) => panic!("mssql should accept a connection, and it does not: {error:?}"),
-        };
-        let mut client = match Client::connect(config, tcp.compat_write()).await {
-            Ok(client) => client,
-            Err(error) => panic!("mssql should start a tds session, and it does not: {error:?}"),
-        };
-        let mut query = Query::new("SELECT 1 FROM sysobjects WHERE name = @P1 AND xtype = 'U'");
-        query.bind("aa");
-        let stream = match query.query(&mut client).await {
-            Ok(stream) => stream,
-            Err(error) => panic!("sysobjects should be readable, and it is not: {error:?}"),
-        };
-        let row = match stream.into_row().await {
-            Ok(row) => row,
-            Err(error) => panic!("the row should be collectable, and it is not: {error:?}"),
-        };
-        row.is_some()
-    };
-    assert!(
-        table_existing_12,
-        "expected table aa to have been created by 20211231_001_Script1.sql"
-    );
-    let table_existing_13 = {
-        let mut config = match Config::from_ado_string(&connection_string) {
-            Ok(config) => config,
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        config.database(&database_name);
-        let tcp = match TcpStream::connect(config.get_addr()).await {
-            Ok(tcp) => tcp,
-            Err(error) => panic!("mssql should accept a connection, and it does not: {error:?}"),
-        };
-        let mut client = match Client::connect(config, tcp.compat_write()).await {
-            Ok(client) => client,
-            Err(error) => panic!("mssql should start a tds session, and it does not: {error:?}"),
-        };
-        let mut query = Query::new("SELECT 1 FROM sysobjects WHERE name = @P1 AND xtype = 'U'");
-        query.bind("placeholder");
-        let stream = match query.query(&mut client).await {
-            Ok(stream) => stream,
-            Err(error) => panic!("sysobjects should be readable, and it is not: {error:?}"),
-        };
-        let row = match stream.into_row().await {
-            Ok(row) => row,
-            Err(error) => panic!("the row should be collectable, and it is not: {error:?}"),
-        };
-        row.is_some()
-    };
-    assert!(
-        !table_existing_13,
-        "expected table placeholder to not exist since 20211230_001_CreateDB.sql was excluded"
-    );
-    eprintln!("[5/{TOTAL}] END checking the tables - passed");
 }
 
-#[cfg(feature = "mssql")]
+#[cfg(feature = "postgres")]
 #[tokio::test]
 #[traced_test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "each step of the test checks the database before and after the call, so the test reads top to bottom"
-)]
-async fn test_given_mssql_scripts_already_applied_when_migrations_run_again_then_they_are_skipped()
-{
-    // What it asserts.
-    // A new SQL Server container gets a database with a unique name, the mssql
-    // fixture scripts, and 20211230_001_CreateDB.sql excluded. The database
-    // does not exist before the delete. The delete succeeds, and the database
-    // still does not exist after it. The migrations run once and succeed, and
-    // the tracking table then holds 20211230_002_Script2.sql and
-    // 20211231_001_Script1.sql, in that order. The migrations then run a second
-    // time. The second run succeeds, and it
-    // logs "setup database executed successfully", "setup versioning table executed
-    // successfully", "script was not run because script was already executed" and
-    // "migration process executed successfully" at INFO. The tracking table holds
-    // exactly two rows, 20211230_002_Script2.sql and 20211231_001_Script1.sql, and
-    // both have an executed_at from the first run, not from the second. The tables
-    // bb and aa exist, and placeholder does not.
-    const TOTAL: u8 = 6;
-    const FIRST_SCRIPT: &str = "20211230_002_Script2.sql";
-    const SECOND_SCRIPT: &str = "20211231_001_Script1.sql";
-
-    eprintln!("[1/{TOTAL}] BEGIN starting the mssql container");
-    let (_container, connection_string) = mssql::start_the_container().await;
-    let database_name = {
-        let nanos = match SystemTime::now().duration_since(UNIX_EPOCH) {
-            Ok(duration) => duration.subsec_nanos(),
-            Err(error) => panic!("the clock should be after the epoch, and it is not: {error:?}"),
-        };
-        format!("testmssql{}{nanos}", std::process::id())
-    };
-    let migration_configuration = match MigrationConfiguration::new(
-        connection_string.as_str(),
-        database_name.as_str(),
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/mssql")
-            .join("test_scripts"),
-        ["20211230_001_CreateDB.sql".to_string()],
-    ) {
-        Ok(value) => value,
-        Err(error) => panic!("invalid migration configuration: {error:?}"),
-    };
-    eprintln!("[1/{TOTAL}] END starting the mssql container - passed");
-
-    eprintln!("[2/{TOTAL}] BEGIN deleting the database");
-    let existing_22 = {
-        let config = match Config::from_ado_string(&connection_string) {
-            Ok(config) => config,
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        let tcp = match TcpStream::connect(config.get_addr()).await {
-            Ok(tcp) => tcp,
-            Err(error) => panic!("mssql should accept a connection, and it does not: {error:?}"),
-        };
-        let mut client = match Client::connect(config, tcp.compat_write()).await {
-            Ok(client) => client,
-            Err(error) => panic!("mssql should start a tds session, and it does not: {error:?}"),
-        };
-        let mut query = Query::new("SELECT 1 FROM sys.databases WHERE name = @P1");
-        query.bind(&database_name);
-        let stream = match query.query(&mut client).await {
-            Ok(stream) => stream,
-            Err(error) => panic!("sys.databases should be readable, and it is not: {error:?}"),
-        };
-        let row = match stream.into_row().await {
-            Ok(row) => row,
-            Err(error) => panic!("the row should be collectable, and it is not: {error:?}"),
-        };
-        row.is_some()
-    };
-    assert!(
-        !existing_22,
-        "expected the database to not exist before the delete"
-    );
-    match try_delete_database_if_exists(DatabaseKind::Mssql, &migration_configuration).await {
-        Ok(value) => value,
-        Err(error) => panic!("expected DeleteDatabaseIfExistAsync to succeed: {error:?}"),
-    }
-    let existing_23 = {
-        let config = match Config::from_ado_string(&connection_string) {
-            Ok(config) => config,
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        let tcp = match TcpStream::connect(config.get_addr()).await {
-            Ok(tcp) => tcp,
-            Err(error) => panic!("mssql should accept a connection, and it does not: {error:?}"),
-        };
-        let mut client = match Client::connect(config, tcp.compat_write()).await {
-            Ok(client) => client,
-            Err(error) => panic!("mssql should start a tds session, and it does not: {error:?}"),
-        };
-        let mut query = Query::new("SELECT 1 FROM sys.databases WHERE name = @P1");
-        query.bind(&database_name);
-        let stream = match query.query(&mut client).await {
-            Ok(stream) => stream,
-            Err(error) => panic!("sys.databases should be readable, and it is not: {error:?}"),
-        };
-        let row = match stream.into_row().await {
-            Ok(row) => row,
-            Err(error) => panic!("the row should be collectable, and it is not: {error:?}"),
-        };
-        row.is_some()
-    };
-    assert!(
-        !existing_23,
-        "expected the database to not exist after the delete, before the first run"
-    );
-    eprintln!("[2/{TOTAL}] END deleting the database - passed");
-
-    eprintln!("[3/{TOTAL}] BEGIN running the migrations the first time");
-    let first_run_started_at = OffsetDateTime::now_utc();
-    match try_apply_migrations(
-        DatabaseKind::Mssql,
-        &migration_configuration,
-        &AtomicBool::new(false),
-    )
-    .await
-    {
-        Ok(value) => value,
-        Err(error) => panic!("expected the first migration run to succeed: {error:?}"),
-    }
-    let first_run_finished_at = OffsetDateTime::now_utc();
-    let rows_after_the_first_run = {
-        let mut config = match Config::from_ado_string(&connection_string) {
-            Ok(config) => config,
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        config.database(&database_name);
-        let tcp = match TcpStream::connect(config.get_addr()).await {
-            Ok(tcp) => tcp,
-            Err(error) => panic!("mssql should accept a connection, and it does not: {error:?}"),
-        };
-        let mut client = match Client::connect(config, tcp.compat_write()).await {
-            Ok(client) => client,
-            Err(error) => panic!("mssql should start a tds session, and it does not: {error:?}"),
-        };
-        let stream = match client
-            .simple_query("SELECT Filename, ExecutedAt, Version FROM DbMigrationsRun ORDER BY Id")
-            .await
-        {
-            Ok(stream) => stream,
-            Err(error) => panic!("the tracking table should be readable, and it is not: {error:?}"),
-        };
-        let rows = match stream.into_first_result().await {
-            Ok(rows) => rows,
-            Err(error) => {
-                panic!("the tracking rows should be collectable, and they are not: {error:?}")
-            }
-        };
-        let mut tracking_rows = Vec::with_capacity(rows.len());
-        for row in rows {
-            let Some(filename) = row.get::<&str, _>("Filename") else {
-                panic!("every tracking row should carry a Filename, and one does not");
-            };
-            let Some(executed_at) = row.get::<OffsetDateTime, _>("ExecutedAt") else {
-                panic!("every tracking row should carry an ExecutedAt, and one does not");
-            };
-            let Some(version) = row.get::<&str, _>("Version") else {
-                panic!("every tracking row should carry a Version, and one does not");
-            };
-            tracking_rows.push((filename.to_string(), executed_at, version.to_string()));
-        }
-        tracking_rows
-    };
-    let filenames_after_the_first_run: Vec<&str> = rows_after_the_first_run
-        .iter()
-        .map(|tracking_row| tracking_row.0.as_str())
-        .collect();
-    assert_eq!(
-        filenames_after_the_first_run,
-        ["20211230_002_Script2.sql", "20211231_001_Script1.sql"],
-        "expected the first run to track both scripts, before the second run"
-    );
-    eprintln!("[3/{TOTAL}] END running the migrations the first time - passed");
-
-    eprintln!("[4/{TOTAL}] BEGIN running the migrations the second time");
-    match try_apply_migrations(
-        DatabaseKind::Mssql,
-        &migration_configuration,
-        &AtomicBool::new(false),
-    )
-    .await
-    {
-        Ok(value) => value,
-        Err(error) => panic!("expected the second migration run to succeed: {error:?}"),
-    }
-    logs_assert(|lines: &[&str]| {
-        const EXPECTED: &str = "setup database executed successfully";
-        const LEVEL: &str = " INFO ";
-        let matching: Vec<&&str> = lines
-            .iter()
-            .filter(|line| line.contains(EXPECTED))
-            .collect();
-        if matching.iter().any(|line| line.contains(LEVEL)) {
-            Ok(())
-        } else {
-            Err(format!(
-                "the log should hold {EXPECTED:?} at INFO, and it holds {matching:?}"
-            ))
-        }
-    });
-    logs_assert(|lines: &[&str]| {
-        const EXPECTED: &str = "setup versioning table executed successfully";
-        const LEVEL: &str = " INFO ";
-        let matching: Vec<&&str> = lines
-            .iter()
-            .filter(|line| line.contains(EXPECTED))
-            .collect();
-        if matching.iter().any(|line| line.contains(LEVEL)) {
-            Ok(())
-        } else {
-            Err(format!(
-                "the log should hold {EXPECTED:?} at INFO, and it holds {matching:?}"
-            ))
-        }
-    });
-    logs_assert(|lines: &[&str]| {
-        const EXPECTED: &str = "script was not run because script was already executed";
-        const LEVEL: &str = " INFO ";
-        let matching: Vec<&&str> = lines
-            .iter()
-            .filter(|line| line.contains(EXPECTED))
-            .collect();
-        if matching.iter().any(|line| line.contains(LEVEL)) {
-            Ok(())
-        } else {
-            Err(format!(
-                "the log should hold {EXPECTED:?} at INFO, and it holds {matching:?}"
-            ))
-        }
-    });
-    logs_assert(|lines: &[&str]| {
-        const EXPECTED: &str = "migration process executed successfully";
-        const LEVEL: &str = " INFO ";
-        let matching: Vec<&&str> = lines
-            .iter()
-            .filter(|line| line.contains(EXPECTED))
-            .collect();
-        if matching.iter().any(|line| line.contains(LEVEL)) {
-            Ok(())
-        } else {
-            Err(format!(
-                "the log should hold {EXPECTED:?} at INFO, and it holds {matching:?}"
-            ))
-        }
-    });
-    eprintln!("[4/{TOTAL}] END running the migrations the second time - passed");
-
-    eprintln!("[5/{TOTAL}] BEGIN reading the tracking table");
-    let rows = {
-        let mut config = match Config::from_ado_string(&connection_string) {
-            Ok(config) => config,
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        config.database(&database_name);
-        let tcp = match TcpStream::connect(config.get_addr()).await {
-            Ok(tcp) => tcp,
-            Err(error) => panic!("mssql should accept a connection, and it does not: {error:?}"),
-        };
-        let mut client = match Client::connect(config, tcp.compat_write()).await {
-            Ok(client) => client,
-            Err(error) => panic!("mssql should start a tds session, and it does not: {error:?}"),
-        };
-        let stream = match client
-            .simple_query("SELECT Filename, ExecutedAt, Version FROM DbMigrationsRun ORDER BY Id")
-            .await
-        {
-            Ok(stream) => stream,
-            Err(error) => panic!("the tracking table should be readable, and it is not: {error:?}"),
-        };
-        let rows = match stream.into_first_result().await {
-            Ok(rows) => rows,
-            Err(error) => {
-                panic!("the tracking rows should be collectable, and they are not: {error:?}")
-            }
-        };
-        let mut tracking_rows = Vec::with_capacity(rows.len());
-        for row in rows {
-            let Some(filename) = row.get::<&str, _>("Filename") else {
-                panic!("every tracking row should carry a Filename, and one does not");
-            };
-            let Some(executed_at) = row.get::<OffsetDateTime, _>("ExecutedAt") else {
-                panic!("every tracking row should carry an ExecutedAt, and one does not");
-            };
-            let Some(version) = row.get::<&str, _>("Version") else {
-                panic!("every tracking row should carry a Version, and one does not");
-            };
-            tracking_rows.push((filename.to_string(), executed_at, version.to_string()));
-        }
-        tracking_rows
-    };
-    let [first, second] = rows.as_slice() else {
-        panic!("expected exactly 2 tracking rows, got {rows:#?}");
-    };
-    assert_eq!(
-        first.0, FIRST_SCRIPT,
-        "the first tracking row should name {}, and it names {}",
-        "20211230_002_Script2.sql", first.0
-    );
-    assert!(
-        first_run_started_at <= first.1,
-        "the first tracking row should be stamped at or after {}, and it is stamped {}",
-        first_run_started_at,
-        first.1
-    );
-    assert!(
-        first.1 <= first_run_finished_at,
-        "the first tracking row should be stamped at or before {}, and it is stamped {}",
-        first_run_finished_at,
-        first.1
-    );
-    assert_eq!(
-        second.0, SECOND_SCRIPT,
-        "the second tracking row should name {}, and it names {}",
-        "20211231_001_Script1.sql", second.0
-    );
-    assert!(
-        first_run_started_at <= second.1,
-        "the second tracking row should be stamped at or after {}, and it is stamped {}",
-        first_run_started_at,
-        second.1
-    );
-    assert!(
-        second.1 <= first_run_finished_at,
-        "the second tracking row should be stamped at or before {}, and it is stamped {}",
-        first_run_finished_at,
-        second.1
-    );
-    eprintln!("[5/{TOTAL}] END reading the tracking table - passed");
-
-    eprintln!("[6/{TOTAL}] BEGIN checking the tables");
-    let table_existing_14 = {
-        let mut config = match Config::from_ado_string(&connection_string) {
-            Ok(config) => config,
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        config.database(&database_name);
-        let tcp = match TcpStream::connect(config.get_addr()).await {
-            Ok(tcp) => tcp,
-            Err(error) => panic!("mssql should accept a connection, and it does not: {error:?}"),
-        };
-        let mut client = match Client::connect(config, tcp.compat_write()).await {
-            Ok(client) => client,
-            Err(error) => panic!("mssql should start a tds session, and it does not: {error:?}"),
-        };
-        let mut query = Query::new("SELECT 1 FROM sysobjects WHERE name = @P1 AND xtype = 'U'");
-        query.bind("bb");
-        let stream = match query.query(&mut client).await {
-            Ok(stream) => stream,
-            Err(error) => panic!("sysobjects should be readable, and it is not: {error:?}"),
-        };
-        let row = match stream.into_row().await {
-            Ok(row) => row,
-            Err(error) => panic!("the row should be collectable, and it is not: {error:?}"),
-        };
-        row.is_some()
-    };
-    assert!(
-        table_existing_14,
-        "expected table bb to have been created by 20211230_002_Script2.sql"
-    );
-    let table_existing_15 = {
-        let mut config = match Config::from_ado_string(&connection_string) {
-            Ok(config) => config,
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        config.database(&database_name);
-        let tcp = match TcpStream::connect(config.get_addr()).await {
-            Ok(tcp) => tcp,
-            Err(error) => panic!("mssql should accept a connection, and it does not: {error:?}"),
-        };
-        let mut client = match Client::connect(config, tcp.compat_write()).await {
-            Ok(client) => client,
-            Err(error) => panic!("mssql should start a tds session, and it does not: {error:?}"),
-        };
-        let mut query = Query::new("SELECT 1 FROM sysobjects WHERE name = @P1 AND xtype = 'U'");
-        query.bind("aa");
-        let stream = match query.query(&mut client).await {
-            Ok(stream) => stream,
-            Err(error) => panic!("sysobjects should be readable, and it is not: {error:?}"),
-        };
-        let row = match stream.into_row().await {
-            Ok(row) => row,
-            Err(error) => panic!("the row should be collectable, and it is not: {error:?}"),
-        };
-        row.is_some()
-    };
-    assert!(
-        table_existing_15,
-        "expected table aa to have been created by 20211231_001_Script1.sql"
-    );
-    let table_existing_16 = {
-        let mut config = match Config::from_ado_string(&connection_string) {
-            Ok(config) => config,
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        config.database(&database_name);
-        let tcp = match TcpStream::connect(config.get_addr()).await {
-            Ok(tcp) => tcp,
-            Err(error) => panic!("mssql should accept a connection, and it does not: {error:?}"),
-        };
-        let mut client = match Client::connect(config, tcp.compat_write()).await {
-            Ok(client) => client,
-            Err(error) => panic!("mssql should start a tds session, and it does not: {error:?}"),
-        };
-        let mut query = Query::new("SELECT 1 FROM sysobjects WHERE name = @P1 AND xtype = 'U'");
-        query.bind("placeholder");
-        let stream = match query.query(&mut client).await {
-            Ok(stream) => stream,
-            Err(error) => panic!("sysobjects should be readable, and it is not: {error:?}"),
-        };
-        let row = match stream.into_row().await {
-            Ok(row) => row,
-            Err(error) => panic!("the row should be collectable, and it is not: {error:?}"),
-        };
-        row.is_some()
-    };
-    assert!(
-        !table_existing_16,
-        "expected table placeholder to not exist since 20211230_001_CreateDB.sql was excluded"
-    );
-    eprintln!("[6/{TOTAL}] END checking the tables - passed");
-}
-
-#[cfg(feature = "mssql")]
-#[tokio::test]
-#[traced_test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "each step of the test checks the database before and after the call, so the test reads top to bottom"
-)]
-async fn test_given_cancelled_flag_when_mssql_migrations_run_then_the_run_stops() {
-    // What it asserts.
-    // A new SQL Server container gets a database with a unique name and the mssql
-    // fixture scripts. The database does not exist before the delete. The
-    // delete succeeds, and the database still does not exist after it. The
-    // cancel flag is set to true, and the migrations run. The run still returns success, logs "migration
-    // process was canceled from the outside" at WARN, and creates no database.
-    const TOTAL: u8 = 4;
-
-    eprintln!("[1/{TOTAL}] BEGIN starting the mssql container");
-    let (_container, connection_string) = mssql::start_the_container().await;
-    let database_name = {
-        let nanos = match SystemTime::now().duration_since(UNIX_EPOCH) {
-            Ok(duration) => duration.subsec_nanos(),
-            Err(error) => panic!("the clock should be after the epoch, and it is not: {error:?}"),
-        };
-        format!("testmssql{}{nanos}", std::process::id())
-    };
-    let migration_configuration = match MigrationConfiguration::new(
-        connection_string.as_str(),
-        database_name.as_str(),
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/mssql")
-            .join("test_scripts"),
-        ["20211230_001_CreateDB.sql".to_string()],
-    ) {
-        Ok(value) => value,
-        Err(error) => panic!("invalid migration configuration: {error:?}"),
-    };
-    eprintln!("[1/{TOTAL}] END starting the mssql container - passed");
-
-    eprintln!("[2/{TOTAL}] BEGIN deleting the database and setting the cancel flag");
-    let existing_24 = {
-        let config = match Config::from_ado_string(&connection_string) {
-            Ok(config) => config,
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        let tcp = match TcpStream::connect(config.get_addr()).await {
-            Ok(tcp) => tcp,
-            Err(error) => panic!("mssql should accept a connection, and it does not: {error:?}"),
-        };
-        let mut client = match Client::connect(config, tcp.compat_write()).await {
-            Ok(client) => client,
-            Err(error) => panic!("mssql should start a tds session, and it does not: {error:?}"),
-        };
-        let mut query = Query::new("SELECT 1 FROM sys.databases WHERE name = @P1");
-        query.bind(&database_name);
-        let stream = match query.query(&mut client).await {
-            Ok(stream) => stream,
-            Err(error) => panic!("sys.databases should be readable, and it is not: {error:?}"),
-        };
-        let row = match stream.into_row().await {
-            Ok(row) => row,
-            Err(error) => panic!("the row should be collectable, and it is not: {error:?}"),
-        };
-        row.is_some()
-    };
-    assert!(
-        !existing_24,
-        "expected the database to not exist before the delete"
-    );
-    match try_delete_database_if_exists(DatabaseKind::Mssql, &migration_configuration).await {
-        Ok(value) => value,
-        Err(error) => panic!("expected DeleteDatabaseIfExistAsync to succeed: {error:?}"),
-    }
-    let existing_25 = {
-        let config = match Config::from_ado_string(&connection_string) {
-            Ok(config) => config,
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        let tcp = match TcpStream::connect(config.get_addr()).await {
-            Ok(tcp) => tcp,
-            Err(error) => panic!("mssql should accept a connection, and it does not: {error:?}"),
-        };
-        let mut client = match Client::connect(config, tcp.compat_write()).await {
-            Ok(client) => client,
-            Err(error) => panic!("mssql should start a tds session, and it does not: {error:?}"),
-        };
-        let mut query = Query::new("SELECT 1 FROM sys.databases WHERE name = @P1");
-        query.bind(&database_name);
-        let stream = match query.query(&mut client).await {
-            Ok(stream) => stream,
-            Err(error) => panic!("sys.databases should be readable, and it is not: {error:?}"),
-        };
-        let row = match stream.into_row().await {
-            Ok(row) => row,
-            Err(error) => panic!("the row should be collectable, and it is not: {error:?}"),
-        };
-        row.is_some()
-    };
-    assert!(
-        !existing_25,
-        "expected the database to not exist after the delete, before the run"
-    );
-    let is_cancelled = AtomicBool::new(false);
-    is_cancelled.store(true, Ordering::SeqCst);
-    eprintln!("[2/{TOTAL}] END deleting the database and setting the cancel flag - passed");
-
-    eprintln!("[3/{TOTAL}] BEGIN running the migrations");
-    match try_apply_migrations(DatabaseKind::Mssql, &migration_configuration, &is_cancelled).await {
-        Ok(value) => value,
-        Err(error) => panic!("expected a cancelled run to still report success: {error:?}"),
-    }
-    logs_assert(|lines: &[&str]| {
-        const EXPECTED: &str = "migration process was canceled from the outside";
-        const LEVEL: &str = " WARN ";
-        let matching: Vec<&&str> = lines
-            .iter()
-            .filter(|line| line.contains(EXPECTED))
-            .collect();
-        if matching.iter().any(|line| line.contains(LEVEL)) {
-            Ok(())
-        } else {
-            Err(format!(
-                "the log should hold {EXPECTED:?} at WARN, and it holds {matching:?}"
-            ))
-        }
-    });
-    eprintln!("[3/{TOTAL}] END running the migrations - passed");
-
-    eprintln!("[4/{TOTAL}] BEGIN checking the database");
-    let existing_26 = {
-        let config = match Config::from_ado_string(&connection_string) {
-            Ok(config) => config,
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        let tcp = match TcpStream::connect(config.get_addr()).await {
-            Ok(tcp) => tcp,
-            Err(error) => panic!("mssql should accept a connection, and it does not: {error:?}"),
-        };
-        let mut client = match Client::connect(config, tcp.compat_write()).await {
-            Ok(client) => client,
-            Err(error) => panic!("mssql should start a tds session, and it does not: {error:?}"),
-        };
-        let mut query = Query::new("SELECT 1 FROM sys.databases WHERE name = @P1");
-        query.bind(&database_name);
-        let stream = match query.query(&mut client).await {
-            Ok(stream) => stream,
-            Err(error) => panic!("sys.databases should be readable, and it is not: {error:?}"),
-        };
-        let row = match stream.into_row().await {
-            Ok(row) => row,
-            Err(error) => panic!("the row should be collectable, and it is not: {error:?}"),
-        };
-        row.is_some()
-    };
-    assert!(
-        !existing_26,
-        "expected database to not have been created since migration was cancelled before any setup ran"
-    );
-    eprintln!("[4/{TOTAL}] END checking the database - passed");
-}
-
-#[cfg(feature = "mssql")]
-#[tokio::test]
-#[traced_test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "each step of the test checks the database before and after the call, so the test reads top to bottom"
-)]
-async fn test_given_failing_mssql_script_when_migrations_run_then_failure_is_reported_and_later_scripts_do_not_run()
+async fn given_postgres_script_that_is_not_utf8_when_migrations_run_then_the_run_reports_that_the_scripts_could_not_be_loaded()
  {
-    const LEVEL: &str = " ERROR ";
-
-    // What it asserts.
-    // A new SQL Server container gets a database with a unique name and the mssql
-    // failure fixture scripts: a good script, a broken script and a later script.
-    // The database does not exist before the delete. The delete succeeds, and the
-    // database still does not exist after it. The migrations run. The run fails
-    // with "migration
-    // process executed with errors", logged at ERROR, and logs "script was not
-    // completed due to exception" at ERROR and "script was skipped due to exception
-    // in previous script" at WARN. The tracking table holds exactly one row,
-    // 20220101_001_GoodScript.sql, with an executed_at between the time before and
-    // the time after the run and the crate version. The only tables are
-    // DbMigrationsRun and goodtable.
-    const TOTAL: u8 = 5;
-    const GOOD_SCRIPT: &str = "20220101_001_GoodScript.sql";
-    const RUN_FAILURE: &str = "migration process executed with errors";
-
-    eprintln!("[1/{TOTAL}] BEGIN starting the mssql container");
-    let (_container, connection_string) = mssql::start_the_container().await;
-    let database_name = {
-        let nanos = match SystemTime::now().duration_since(UNIX_EPOCH) {
-            Ok(duration) => duration.subsec_nanos(),
-            Err(error) => panic!("the clock should be after the epoch, and it is not: {error:?}"),
-        };
-        format!("testmssql{}{nanos}", std::process::id())
-    };
-    let migration_configuration = match MigrationConfiguration::new(
-        connection_string.as_str(),
-        database_name.as_str(),
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/mssql")
-            .join("test_scripts_failure"),
-        Vec::<String>::new(),
-    ) {
-        Ok(value) => value,
-        Err(error) => panic!("invalid migration configuration: {error:?}"),
-    };
-    eprintln!("[1/{TOTAL}] END starting the mssql container - passed");
-
-    eprintln!("[2/{TOTAL}] BEGIN deleting the database");
-    let existing_27 = {
-        let config = match Config::from_ado_string(&connection_string) {
-            Ok(config) => config,
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        let tcp = match TcpStream::connect(config.get_addr()).await {
-            Ok(tcp) => tcp,
-            Err(error) => panic!("mssql should accept a connection, and it does not: {error:?}"),
-        };
-        let mut client = match Client::connect(config, tcp.compat_write()).await {
-            Ok(client) => client,
-            Err(error) => panic!("mssql should start a tds session, and it does not: {error:?}"),
-        };
-        let mut query = Query::new("SELECT 1 FROM sys.databases WHERE name = @P1");
-        query.bind(&database_name);
-        let stream = match query.query(&mut client).await {
-            Ok(stream) => stream,
-            Err(error) => panic!("sys.databases should be readable, and it is not: {error:?}"),
-        };
-        let row = match stream.into_row().await {
-            Ok(row) => row,
-            Err(error) => panic!("the row should be collectable, and it is not: {error:?}"),
-        };
-        row.is_some()
-    };
-    assert!(
-        !existing_27,
-        "expected the database to not exist before the delete"
-    );
-    match try_delete_database_if_exists(DatabaseKind::Mssql, &migration_configuration).await {
-        Ok(value) => value,
-        Err(error) => panic!("expected DeleteDatabaseIfExistAsync to succeed: {error:?}"),
-    }
-    let existing_28 = {
-        let config = match Config::from_ado_string(&connection_string) {
-            Ok(config) => config,
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        let tcp = match TcpStream::connect(config.get_addr()).await {
-            Ok(tcp) => tcp,
-            Err(error) => panic!("mssql should accept a connection, and it does not: {error:?}"),
-        };
-        let mut client = match Client::connect(config, tcp.compat_write()).await {
-            Ok(client) => client,
-            Err(error) => panic!("mssql should start a tds session, and it does not: {error:?}"),
-        };
-        let mut query = Query::new("SELECT 1 FROM sys.databases WHERE name = @P1");
-        query.bind(&database_name);
-        let stream = match query.query(&mut client).await {
-            Ok(stream) => stream,
-            Err(error) => panic!("sys.databases should be readable, and it is not: {error:?}"),
-        };
-        let row = match stream.into_row().await {
-            Ok(row) => row,
-            Err(error) => panic!("the row should be collectable, and it is not: {error:?}"),
-        };
-        row.is_some()
-    };
-    assert!(
-        !existing_28,
-        "expected the database to not exist after the delete, before the run"
-    );
-    eprintln!("[2/{TOTAL}] END deleting the database - passed");
-
-    eprintln!("[3/{TOTAL}] BEGIN running the migrations");
-    let before = OffsetDateTime::now_utc();
-    let message = match try_apply_migrations(
-        DatabaseKind::Mssql,
-        &migration_configuration,
-        &AtomicBool::new(false),
-    )
-    .await
-    {
-        Ok(()) => panic!("expected the migration run to report failure when a script fails"),
-        Err(error_kind) => error_kind.to_string(),
-    };
-    let after = OffsetDateTime::now_utc();
+    let outcome = postgres::run_the_migrations_with_a_script_that_is_not_utf8().await;
     assert_eq!(
-        message, RUN_FAILURE,
-        "the run should report {}, and it reports {}",
-        "migration process executed with errors", message
+        outcome.action.result,
+        Err(SCRIPTS_NOT_LOADED.to_string()),
+        "the run should report {SCRIPTS_NOT_LOADED:?}, and it reports {:?}",
+        outcome.action.result
     );
-    logs_assert(|lines: &[&str]| {
-        let expected: &str = &message;
-        let matching: Vec<&&str> = lines
-            .iter()
-            .filter(|line| line.contains(expected))
-            .collect();
-        if matching.iter().any(|line| line.contains(LEVEL)) {
-            Ok(())
-        } else {
-            Err(format!(
-                "the log should hold {expected:?} at ERROR, and it holds {matching:?}"
-            ))
-        }
-    });
-    logs_assert(|lines: &[&str]| {
-        const EXPECTED: &str = "script was not completed due to exception";
-        const LEVEL: &str = " ERROR ";
-        let matching: Vec<&&str> = lines
-            .iter()
-            .filter(|line| line.contains(EXPECTED))
-            .collect();
-        if matching.iter().any(|line| line.contains(LEVEL)) {
-            Ok(())
-        } else {
-            Err(format!(
-                "the log should hold {EXPECTED:?} at ERROR, and it holds {matching:?}"
-            ))
-        }
-    });
-    logs_assert(|lines: &[&str]| {
-        const EXPECTED: &str = "script was skipped due to exception in previous script";
-        const LEVEL: &str = " WARN ";
-        let matching: Vec<&&str> = lines
-            .iter()
-            .filter(|line| line.contains(EXPECTED))
-            .collect();
-        if matching.iter().any(|line| line.contains(LEVEL)) {
-            Ok(())
-        } else {
-            Err(format!(
-                "the log should hold {EXPECTED:?} at WARN, and it holds {matching:?}"
-            ))
-        }
-    });
-    eprintln!("[3/{TOTAL}] END running the migrations - passed");
-
-    eprintln!("[4/{TOTAL}] BEGIN reading the tracking table");
-    let rows = {
-        let mut config = match Config::from_ado_string(&connection_string) {
-            Ok(config) => config,
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        config.database(&database_name);
-        let tcp = match TcpStream::connect(config.get_addr()).await {
-            Ok(tcp) => tcp,
-            Err(error) => panic!("mssql should accept a connection, and it does not: {error:?}"),
-        };
-        let mut client = match Client::connect(config, tcp.compat_write()).await {
-            Ok(client) => client,
-            Err(error) => panic!("mssql should start a tds session, and it does not: {error:?}"),
-        };
-        let stream = match client
-            .simple_query("SELECT Filename, ExecutedAt, Version FROM DbMigrationsRun ORDER BY Id")
-            .await
-        {
-            Ok(stream) => stream,
-            Err(error) => panic!("the tracking table should be readable, and it is not: {error:?}"),
-        };
-        let rows = match stream.into_first_result().await {
-            Ok(rows) => rows,
-            Err(error) => {
-                panic!("the tracking rows should be collectable, and they are not: {error:?}")
-            }
-        };
-        let mut tracking_rows = Vec::with_capacity(rows.len());
-        for row in rows {
-            let Some(filename) = row.get::<&str, _>("Filename") else {
-                panic!("every tracking row should carry a Filename, and one does not");
-            };
-            let Some(executed_at) = row.get::<OffsetDateTime, _>("ExecutedAt") else {
-                panic!("every tracking row should carry an ExecutedAt, and one does not");
-            };
-            let Some(version) = row.get::<&str, _>("Version") else {
-                panic!("every tracking row should carry a Version, and one does not");
-            };
-            tracking_rows.push((filename.to_string(), executed_at, version.to_string()));
-        }
-        tracking_rows
-    };
-    let [only] = rows.as_slice() else {
-        panic!("expected exactly 1 tracking row for the one script that succeeded, got {rows:#?}");
-    };
-    assert_eq!(
-        only.0, GOOD_SCRIPT,
-        "the only tracking row should name {}, and it names {}",
-        "20220101_001_GoodScript.sql", only.0
-    );
-    assert!(
-        before <= only.1 && only.1 <= after,
-        "the only tracking row should be stamped between {} and {}, and it is stamped {}",
-        before,
-        after,
-        only.1
-    );
-    assert_eq!(
-        only.2,
-        env!("CARGO_PKG_VERSION"),
-        "the only tracking row should carry the crate version, and it carries {}",
-        only.2
-    );
-    eprintln!("[4/{TOTAL}] END reading the tracking table - passed");
-
-    eprintln!("[5/{TOTAL}] BEGIN checking the tables");
-    let tables = {
-        let mut config = match Config::from_ado_string(&connection_string) {
-            Ok(config) => config,
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        config.database(&database_name);
-        let tcp = match TcpStream::connect(config.get_addr()).await {
-            Ok(tcp) => tcp,
-            Err(error) => panic!("mssql should accept a connection, and it does not: {error:?}"),
-        };
-        let mut client = match Client::connect(config, tcp.compat_write()).await {
-            Ok(client) => client,
-            Err(error) => panic!("mssql should start a tds session, and it does not: {error:?}"),
-        };
-        let stream = match client
-            .simple_query("SELECT name FROM sys.tables ORDER BY name")
-            .await
-        {
-            Ok(stream) => stream,
-            Err(error) => panic!("sys.tables should be readable, and it is not: {error:?}"),
-        };
-        let rows = match stream.into_first_result().await {
-            Ok(rows) => rows,
-            Err(error) => {
-                panic!("the table rows should be collectable, and they are not: {error:?}")
-            }
-        };
-        let mut names = Vec::with_capacity(rows.len());
-        for row in rows {
-            let Some(name) = row.get::<&str, _>("name") else {
-                panic!("every row should carry a name, and one does not");
-            };
-            names.push(name.to_string());
-        }
-        names
-    };
-    assert_eq!(
-        tables,
-        vec!["DbMigrationsRun".to_string(), "goodtable".to_string()],
-        "expected exactly the tracking table and goodtable to exist — the broken script created nothing and the skipped script must not have run"
-    );
-    eprintln!("[5/{TOTAL}] END checking the tables - passed");
 }
 
-#[cfg(feature = "mssql")]
+#[cfg(feature = "postgres")]
 #[tokio::test]
 #[traced_test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "each step of the test checks the database before and after the call, so the test reads top to bottom"
-)]
-async fn test_given_mssql_scripts_that_cannot_be_loaded_when_migrations_run_then_failure_is_reported()
+async fn given_postgres_script_that_is_not_utf8_when_migrations_run_then_the_log_reports_that_the_scripts_could_not_be_loaded_as_an_error()
  {
-    const LOAD_FAILURE: &str =
-        "One or more scripts could not be loaded, is the sequence patterns correct?";
-    const LEVEL: &str = " ERROR ";
+    let _outcome = postgres::run_the_migrations_with_a_script_that_is_not_utf8().await;
+    logs_assert(|lines: &[&str]| check_a_log_line_holds(lines, &[SCRIPTS_NOT_LOADED], ERROR));
+}
 
-    // What it asserts.
-    // A new SQL Server container gets a database with a unique name and a scripts
-    // directory that does not exist. The database does not exist before the
-    // delete. The delete succeeds, and the database still does not exist after
-    // it. The migrations run.
-    // The run fails with "One or more scripts could not be loaded, is the
-    // sequence patterns correct?", logged at ERROR, logs "migration process
-    // executed with errors" at ERROR, and logs no "script was run". The database
-    // exists, its only table is DbMigrationsRun, and the tracking table is empty.
-    const TOTAL: u8 = 5;
-
-    eprintln!("[1/{TOTAL}] BEGIN starting the mssql container");
-    let (_container, connection_string) = mssql::start_the_container().await;
-    let database_name = {
-        let nanos = match SystemTime::now().duration_since(UNIX_EPOCH) {
-            Ok(duration) => duration.subsec_nanos(),
-            Err(error) => panic!("the clock should be after the epoch, and it is not: {error:?}"),
-        };
-        format!("testmssql{}{nanos}", std::process::id())
-    };
-    let migration_configuration = match MigrationConfiguration::new(
-        connection_string.as_str(),
-        database_name.as_str(),
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/mssql")
-            .join("does_not_exist"),
-        Vec::<String>::new(),
-    ) {
-        Ok(value) => value,
-        Err(error) => panic!("invalid migration configuration: {error:?}"),
-    };
-    eprintln!("[1/{TOTAL}] END starting the mssql container - passed");
-
-    eprintln!("[2/{TOTAL}] BEGIN deleting the database");
-    let existing_29 = {
-        let config = match Config::from_ado_string(&connection_string) {
-            Ok(config) => config,
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        let tcp = match TcpStream::connect(config.get_addr()).await {
-            Ok(tcp) => tcp,
-            Err(error) => panic!("mssql should accept a connection, and it does not: {error:?}"),
-        };
-        let mut client = match Client::connect(config, tcp.compat_write()).await {
-            Ok(client) => client,
-            Err(error) => panic!("mssql should start a tds session, and it does not: {error:?}"),
-        };
-        let mut query = Query::new("SELECT 1 FROM sys.databases WHERE name = @P1");
-        query.bind(&database_name);
-        let stream = match query.query(&mut client).await {
-            Ok(stream) => stream,
-            Err(error) => panic!("sys.databases should be readable, and it is not: {error:?}"),
-        };
-        let row = match stream.into_row().await {
-            Ok(row) => row,
-            Err(error) => panic!("the row should be collectable, and it is not: {error:?}"),
-        };
-        row.is_some()
-    };
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_postgres_script_that_is_not_utf8_when_migrations_run_then_the_log_holds_no_script_that_was_run()
+ {
+    let _outcome = postgres::run_the_migrations_with_a_script_that_is_not_utf8().await;
     assert!(
-        !existing_29,
-        "expected the database to not exist before the delete"
+        !logs_contain(SCRIPT_WAS_RUN),
+        "the log should not hold {SCRIPT_WAS_RUN:?}, and it does"
     );
-    match try_delete_database_if_exists(DatabaseKind::Mssql, &migration_configuration).await {
-        Ok(value) => value,
-        Err(error) => panic!("expected DeleteDatabaseIfExistAsync to succeed: {error:?}"),
-    }
-    let existing_30 = {
-        let config = match Config::from_ado_string(&connection_string) {
-            Ok(config) => config,
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        let tcp = match TcpStream::connect(config.get_addr()).await {
-            Ok(tcp) => tcp,
-            Err(error) => panic!("mssql should accept a connection, and it does not: {error:?}"),
-        };
-        let mut client = match Client::connect(config, tcp.compat_write()).await {
-            Ok(client) => client,
-            Err(error) => panic!("mssql should start a tds session, and it does not: {error:?}"),
-        };
-        let mut query = Query::new("SELECT 1 FROM sys.databases WHERE name = @P1");
-        query.bind(&database_name);
-        let stream = match query.query(&mut client).await {
-            Ok(stream) => stream,
-            Err(error) => panic!("sys.databases should be readable, and it is not: {error:?}"),
-        };
-        let row = match stream.into_row().await {
-            Ok(row) => row,
-            Err(error) => panic!("the row should be collectable, and it is not: {error:?}"),
-        };
-        row.is_some()
-    };
-    assert!(
-        !existing_30,
-        "expected the database to not exist after the delete, before the run"
-    );
-    eprintln!("[2/{TOTAL}] END deleting the database - passed");
+}
 
-    eprintln!("[3/{TOTAL}] BEGIN running the migrations");
-    let message = match try_apply_migrations(
-        DatabaseKind::Mssql,
-        &migration_configuration,
-        &AtomicBool::new(false),
-    )
-    .await
-    {
-        Ok(()) => {
-            panic!("expected the migration run to report failure when the scripts cannot be loaded")
-        }
-        Err(error_kind) => error_kind.to_string(),
-    };
-    assert_eq!(
-        message, LOAD_FAILURE,
-        "the run should report {LOAD_FAILURE}, and it reports {message}"
-    );
-    logs_assert(|lines: &[&str]| {
-        let expected: &str = &message;
-        let matching: Vec<&&str> = lines
-            .iter()
-            .filter(|line| line.contains(expected))
-            .collect();
-        if matching.iter().any(|line| line.contains(LEVEL)) {
-            Ok(())
-        } else {
-            Err(format!(
-                "the log should hold {expected:?} at ERROR, and it holds {matching:?}"
-            ))
-        }
-    });
-    logs_assert(|lines: &[&str]| {
-        const EXPECTED: &str = "migration process executed with errors";
-        const LEVEL: &str = " ERROR ";
-        let matching: Vec<&&str> = lines
-            .iter()
-            .filter(|line| line.contains(EXPECTED))
-            .collect();
-        if matching.iter().any(|line| line.contains(LEVEL)) {
-            Ok(())
-        } else {
-            Err(format!(
-                "the log should hold {EXPECTED:?} at ERROR, and it holds {matching:?}"
-            ))
-        }
-    });
-    assert!(
-        !logs_contain("script was run"),
-        "expected no script to run when the scripts could not be loaded"
-    );
-    eprintln!("[3/{TOTAL}] END running the migrations - passed");
-
-    eprintln!("[4/{TOTAL}] BEGIN checking the database and its tables");
-    let existing_31 = {
-        let config = match Config::from_ado_string(&connection_string) {
-            Ok(config) => config,
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        let tcp = match TcpStream::connect(config.get_addr()).await {
-            Ok(tcp) => tcp,
-            Err(error) => panic!("mssql should accept a connection, and it does not: {error:?}"),
-        };
-        let mut client = match Client::connect(config, tcp.compat_write()).await {
-            Ok(client) => client,
-            Err(error) => panic!("mssql should start a tds session, and it does not: {error:?}"),
-        };
-        let mut query = Query::new("SELECT 1 FROM sys.databases WHERE name = @P1");
-        query.bind(&database_name);
-        let stream = match query.query(&mut client).await {
-            Ok(stream) => stream,
-            Err(error) => panic!("sys.databases should be readable, and it is not: {error:?}"),
-        };
-        let row = match stream.into_row().await {
-            Ok(row) => row,
-            Err(error) => panic!("the row should be collectable, and it is not: {error:?}"),
-        };
-        row.is_some()
-    };
-    assert!(
-        existing_31,
-        "expected the database to exist, since it is created before scripts are loaded"
-    );
-    let tables = {
-        let mut config = match Config::from_ado_string(&connection_string) {
-            Ok(config) => config,
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        config.database(&database_name);
-        let tcp = match TcpStream::connect(config.get_addr()).await {
-            Ok(tcp) => tcp,
-            Err(error) => panic!("mssql should accept a connection, and it does not: {error:?}"),
-        };
-        let mut client = match Client::connect(config, tcp.compat_write()).await {
-            Ok(client) => client,
-            Err(error) => panic!("mssql should start a tds session, and it does not: {error:?}"),
-        };
-        let stream = match client
-            .simple_query("SELECT name FROM sys.tables ORDER BY name")
-            .await
-        {
-            Ok(stream) => stream,
-            Err(error) => panic!("sys.tables should be readable, and it is not: {error:?}"),
-        };
-        let rows = match stream.into_first_result().await {
-            Ok(rows) => rows,
-            Err(error) => {
-                panic!("the table rows should be collectable, and they are not: {error:?}")
-            }
-        };
-        let mut names = Vec::with_capacity(rows.len());
-        for row in rows {
-            let Some(name) = row.get::<&str, _>("name") else {
-                panic!("every row should carry a name, and one does not");
-            };
-            names.push(name.to_string());
-        }
-        names
-    };
-    assert_eq!(
-        tables,
-        vec!["DbMigrationsRun".to_string()],
-        "expected only the tracking table — no migration script may have created anything"
-    );
-    eprintln!("[4/{TOTAL}] END checking the database and its tables - passed");
-
-    eprintln!("[5/{TOTAL}] BEGIN reading the tracking table");
-    let rows = {
-        let mut config = match Config::from_ado_string(&connection_string) {
-            Ok(config) => config,
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        config.database(&database_name);
-        let tcp = match TcpStream::connect(config.get_addr()).await {
-            Ok(tcp) => tcp,
-            Err(error) => panic!("mssql should accept a connection, and it does not: {error:?}"),
-        };
-        let mut client = match Client::connect(config, tcp.compat_write()).await {
-            Ok(client) => client,
-            Err(error) => panic!("mssql should start a tds session, and it does not: {error:?}"),
-        };
-        let stream = match client
-            .simple_query("SELECT Filename, ExecutedAt, Version FROM DbMigrationsRun ORDER BY Id")
-            .await
-        {
-            Ok(stream) => stream,
-            Err(error) => panic!("the tracking table should be readable, and it is not: {error:?}"),
-        };
-        let rows = match stream.into_first_result().await {
-            Ok(rows) => rows,
-            Err(error) => {
-                panic!("the tracking rows should be collectable, and they are not: {error:?}")
-            }
-        };
-        let mut tracking_rows = Vec::with_capacity(rows.len());
-        for row in rows {
-            let Some(filename) = row.get::<&str, _>("Filename") else {
-                panic!("every tracking row should carry a Filename, and one does not");
-            };
-            let Some(executed_at) = row.get::<OffsetDateTime, _>("ExecutedAt") else {
-                panic!("every tracking row should carry an ExecutedAt, and one does not");
-            };
-            let Some(version) = row.get::<&str, _>("Version") else {
-                panic!("every tracking row should carry a Version, and one does not");
-            };
-            tracking_rows.push((filename.to_string(), executed_at, version.to_string()));
-        }
-        tracking_rows
-    };
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[traced_test]
+async fn given_postgres_script_that_is_not_utf8_when_migrations_run_then_the_tracking_table_is_empty()
+ {
+    let outcome = postgres::run_the_migrations_with_a_script_that_is_not_utf8().await;
+    let rows =
+        postgres::read_the_tracking_rows(&outcome.connection_string, &outcome.database_name).await;
     assert!(
         rows.is_empty(),
-        "expected no tracking rows to have been written, got {rows:#?}"
+        "the tracking table should be empty, and it holds {rows:#?}"
     );
-    eprintln!("[5/{TOTAL}] END reading the tracking table - passed");
 }
 
 #[cfg(feature = "mssql")]
 #[tokio::test]
 #[traced_test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "each step of the test checks the database before and after the call, so the test reads top to bottom"
-)]
-async fn test_given_mssql_database_is_offline_when_migrations_run_then_tracking_table_failure_is_reported()
- {
-    const LEVEL: &str = " ERROR ";
-
-    // What it asserts.
-    // A new SQL Server container gets a database with a unique name and the mssql
-    // fixture scripts. The database is created up front and set offline. Before
-    // the run, the database exists and is offline. The migrations run. The run
-    // fails with "setup versioning table executed with
-    // errors", logged at ERROR, logs "setup database executed successfully" at
-    // INFO and "migration process executed with errors" at ERROR, and logs neither
-    // "setup versioning table executed successfully" nor "script was run". The
-    // database is still offline after the run. After the database is online
-    // again, DbMigrationsRun does not exist and the database has no tables at all.
-    const TOTAL: u8 = 4;
-    const VERSIONING_FAILURE: &str = "setup versioning table executed with errors";
-
-    eprintln!("[1/{TOTAL}] BEGIN starting the mssql container");
-    let (_container, connection_string) = mssql::start_the_container().await;
-    let database_name = {
-        let nanos = match SystemTime::now().duration_since(UNIX_EPOCH) {
-            Ok(duration) => duration.subsec_nanos(),
-            Err(error) => panic!("the clock should be after the epoch, and it is not: {error:?}"),
-        };
-        format!("testmssql{}{nanos}", std::process::id())
-    };
-    let migration_configuration = match MigrationConfiguration::new(
-        connection_string.as_str(),
-        database_name.as_str(),
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/mssql")
-            .join("test_scripts"),
-        Vec::<String>::new(),
-    ) {
-        Ok(value) => value,
-        Err(error) => panic!("invalid migration configuration: {error:?}"),
-    };
-    eprintln!("[1/{TOTAL}] END starting the mssql container - passed");
-
-    eprintln!("[2/{TOTAL}] BEGIN creating a database that is offline");
-    mssql::create_the_database(&connection_string, &database_name).await;
-    mssql::set_whether_the_database_is_online(&connection_string, &database_name, false).await;
-    let existing_32 = {
-        let config = match Config::from_ado_string(&connection_string) {
-            Ok(config) => config,
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        let tcp = match TcpStream::connect(config.get_addr()).await {
-            Ok(tcp) => tcp,
-            Err(error) => panic!("mssql should accept a connection, and it does not: {error:?}"),
-        };
-        let mut client = match Client::connect(config, tcp.compat_write()).await {
-            Ok(client) => client,
-            Err(error) => panic!("mssql should start a tds session, and it does not: {error:?}"),
-        };
-        let mut query = Query::new("SELECT 1 FROM sys.databases WHERE name = @P1");
-        query.bind(&database_name);
-        let stream = match query.query(&mut client).await {
-            Ok(stream) => stream,
-            Err(error) => panic!("sys.databases should be readable, and it is not: {error:?}"),
-        };
-        let row = match stream.into_row().await {
-            Ok(row) => row,
-            Err(error) => panic!("the row should be collectable, and it is not: {error:?}"),
-        };
-        row.is_some()
-    };
-    assert!(existing_32, "expected the database to exist before the run");
-    let online = {
-        let config = match Config::from_ado_string(&connection_string) {
-            Ok(config) => config,
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        let tcp = match TcpStream::connect(config.get_addr()).await {
-            Ok(tcp) => tcp,
-            Err(error) => panic!("mssql should accept a connection, and it does not: {error:?}"),
-        };
-        let mut client = match Client::connect(config, tcp.compat_write()).await {
-            Ok(client) => client,
-            Err(error) => panic!("mssql should start a tds session, and it does not: {error:?}"),
-        };
-        let mut query = Query::new("SELECT state_desc FROM sys.databases WHERE name = @P1");
-        query.bind(&database_name);
-        let stream = match query.query(&mut client).await {
-            Ok(stream) => stream,
-            Err(error) => panic!("sys.databases should be readable, and it is not: {error:?}"),
-        };
-        let row = match stream.into_row().await {
-            Ok(row) => row,
-            Err(error) => panic!("the row should be collectable, and it is not: {error:?}"),
-        };
-        row.and_then(|row| {
-            row.get::<&str, _>("state_desc")
-                .map(|state| state == "ONLINE")
-        })
-        .unwrap_or(false)
-    };
-    assert!(
-        !online,
-        "expected the database to be offline before the run"
-    );
-    eprintln!("[2/{TOTAL}] END creating a database that is offline - passed");
-
-    eprintln!("[3/{TOTAL}] BEGIN running the migrations");
-    let message = match try_apply_migrations(
-        DatabaseKind::Mssql,
-        &migration_configuration,
-        &AtomicBool::new(false),
-    )
-    .await
-    {
-        Ok(()) => panic!(
-            "expected the migration run to report failure when the tracking table cannot be created"
-        ),
-        Err(error_kind) => error_kind.to_string(),
-    };
+async fn given_there_is_no_mssql_database_when_migrations_run_then_the_run_succeeds() {
+    let outcome = mssql::run_the_migrations_on_an_empty_database().await;
     assert_eq!(
-        message, VERSIONING_FAILURE,
-        "the run should report {}, and it reports {}",
-        "setup versioning table executed with errors", message
+        outcome.action.result,
+        Ok(()),
+        "the run should succeed, and it reports {:?}",
+        outcome.action.result
     );
-    logs_assert(|lines: &[&str]| {
-        let expected: &str = &message;
-        let matching: Vec<&&str> = lines
-            .iter()
-            .filter(|line| line.contains(expected))
-            .collect();
-        if matching.iter().any(|line| line.contains(LEVEL)) {
-            Ok(())
-        } else {
-            Err(format!(
-                "the log should hold {expected:?} at ERROR, and it holds {matching:?}"
-            ))
-        }
-    });
-    logs_assert(|lines: &[&str]| {
-        const EXPECTED: &str = "setup database executed successfully";
-        const LEVEL: &str = " INFO ";
-        let matching: Vec<&&str> = lines
-            .iter()
-            .filter(|line| line.contains(EXPECTED))
-            .collect();
-        if matching.iter().any(|line| line.contains(LEVEL)) {
-            Ok(())
-        } else {
-            Err(format!(
-                "the log should hold {EXPECTED:?} at INFO, and it holds {matching:?}"
-            ))
-        }
-    });
-    logs_assert(|lines: &[&str]| {
-        const EXPECTED: &str = "migration process executed with errors";
-        const LEVEL: &str = " ERROR ";
-        let matching: Vec<&&str> = lines
-            .iter()
-            .filter(|line| line.contains(EXPECTED))
-            .collect();
-        if matching.iter().any(|line| line.contains(LEVEL)) {
-            Ok(())
-        } else {
-            Err(format!(
-                "the log should hold {EXPECTED:?} at ERROR, and it holds {matching:?}"
-            ))
-        }
-    });
-    assert!(
-        !logs_contain("setup versioning table executed successfully"),
-        "expected the versioning-table step to not report success"
-    );
-    assert!(
-        !logs_contain("script was run"),
-        "expected no script to run when the tracking table could not be created"
-    );
-    let online_2 = {
-        let config = match Config::from_ado_string(&connection_string) {
-            Ok(config) => config,
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        let tcp = match TcpStream::connect(config.get_addr()).await {
-            Ok(tcp) => tcp,
-            Err(error) => panic!("mssql should accept a connection, and it does not: {error:?}"),
-        };
-        let mut client = match Client::connect(config, tcp.compat_write()).await {
-            Ok(client) => client,
-            Err(error) => panic!("mssql should start a tds session, and it does not: {error:?}"),
-        };
-        let mut query = Query::new("SELECT state_desc FROM sys.databases WHERE name = @P1");
-        query.bind(&database_name);
-        let stream = match query.query(&mut client).await {
-            Ok(stream) => stream,
-            Err(error) => panic!("sys.databases should be readable, and it is not: {error:?}"),
-        };
-        let row = match stream.into_row().await {
-            Ok(row) => row,
-            Err(error) => panic!("the row should be collectable, and it is not: {error:?}"),
-        };
-        row.and_then(|row| {
-            row.get::<&str, _>("state_desc")
-                .map(|state| state == "ONLINE")
-        })
-        .unwrap_or(false)
-    };
-    assert!(
-        !online_2,
-        "expected the database to still be offline after the run"
-    );
-    eprintln!("[3/{TOTAL}] END running the migrations - passed");
-
-    eprintln!("[4/{TOTAL}] BEGIN checking the tables");
-    mssql::set_whether_the_database_is_online(&connection_string, &database_name, true).await;
-    let table_existing_17 = {
-        let mut config = match Config::from_ado_string(&connection_string) {
-            Ok(config) => config,
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        config.database(&database_name);
-        let tcp = match TcpStream::connect(config.get_addr()).await {
-            Ok(tcp) => tcp,
-            Err(error) => panic!("mssql should accept a connection, and it does not: {error:?}"),
-        };
-        let mut client = match Client::connect(config, tcp.compat_write()).await {
-            Ok(client) => client,
-            Err(error) => panic!("mssql should start a tds session, and it does not: {error:?}"),
-        };
-        let mut query = Query::new("SELECT 1 FROM sysobjects WHERE name = @P1 AND xtype = 'U'");
-        query.bind("DbMigrationsRun");
-        let stream = match query.query(&mut client).await {
-            Ok(stream) => stream,
-            Err(error) => panic!("sysobjects should be readable, and it is not: {error:?}"),
-        };
-        let row = match stream.into_row().await {
-            Ok(row) => row,
-            Err(error) => panic!("the row should be collectable, and it is not: {error:?}"),
-        };
-        row.is_some()
-    };
-    assert!(
-        !table_existing_17,
-        "expected the tracking table to not exist"
-    );
-    let tables = {
-        let mut config = match Config::from_ado_string(&connection_string) {
-            Ok(config) => config,
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        config.database(&database_name);
-        let tcp = match TcpStream::connect(config.get_addr()).await {
-            Ok(tcp) => tcp,
-            Err(error) => panic!("mssql should accept a connection, and it does not: {error:?}"),
-        };
-        let mut client = match Client::connect(config, tcp.compat_write()).await {
-            Ok(client) => client,
-            Err(error) => panic!("mssql should start a tds session, and it does not: {error:?}"),
-        };
-        let stream = match client
-            .simple_query("SELECT name FROM sys.tables ORDER BY name")
-            .await
-        {
-            Ok(stream) => stream,
-            Err(error) => panic!("sys.tables should be readable, and it is not: {error:?}"),
-        };
-        let rows = match stream.into_first_result().await {
-            Ok(rows) => rows,
-            Err(error) => {
-                panic!("the table rows should be collectable, and they are not: {error:?}")
-            }
-        };
-        let mut names = Vec::with_capacity(rows.len());
-        for row in rows {
-            let Some(name) = row.get::<&str, _>("name") else {
-                panic!("every row should carry a name, and one does not");
-            };
-            names.push(name.to_string());
-        }
-        names
-    };
-    assert!(
-        tables.is_empty(),
-        "expected no tables at all — no tracking table and no script ran, got {tables:?}"
-    );
-    eprintln!("[4/{TOTAL}] END checking the tables - passed");
 }
 
 #[cfg(feature = "mssql")]
 #[tokio::test]
 #[traced_test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "each step of the test checks the database before and after the call, so the test reads top to bottom"
-)]
-async fn test_given_no_mssql_database_when_delete_runs_then_nothing_changes() {
-    // What it asserts.
-    // A new SQL Server container gets a database name that no database has. The
-    // database does not exist before the delete. The delete succeeds, logs
-    // "DeleteDatabaseIfExistAsync has executed" at INFO, and logs no
-    // "DeleteDatabaseIfExistAsync executed with error". The database still does
-    // not exist afterwards.
-    const TOTAL: u8 = 3;
-
-    eprintln!("[1/{TOTAL}] BEGIN starting the mssql container");
-    let (_container, connection_string) = mssql::start_the_container().await;
-    let database_name = {
-        let nanos = match SystemTime::now().duration_since(UNIX_EPOCH) {
-            Ok(duration) => duration.subsec_nanos(),
-            Err(error) => panic!("the clock should be after the epoch, and it is not: {error:?}"),
-        };
-        format!("testmssql{}{nanos}", std::process::id())
-    };
-    let migration_configuration = match MigrationConfiguration::new(
-        connection_string.as_str(),
-        database_name.as_str(),
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/mssql")
-            .join("test_scripts"),
-        Vec::<String>::new(),
-    ) {
-        Ok(value) => value,
-        Err(error) => panic!("invalid migration configuration: {error:?}"),
-    };
-    let existing_33 = {
-        let config = match Config::from_ado_string(&connection_string) {
-            Ok(config) => config,
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        let tcp = match TcpStream::connect(config.get_addr()).await {
-            Ok(tcp) => tcp,
-            Err(error) => panic!("mssql should accept a connection, and it does not: {error:?}"),
-        };
-        let mut client = match Client::connect(config, tcp.compat_write()).await {
-            Ok(client) => client,
-            Err(error) => panic!("mssql should start a tds session, and it does not: {error:?}"),
-        };
-        let mut query = Query::new("SELECT 1 FROM sys.databases WHERE name = @P1");
-        query.bind(&database_name);
-        let stream = match query.query(&mut client).await {
-            Ok(stream) => stream,
-            Err(error) => panic!("sys.databases should be readable, and it is not: {error:?}"),
-        };
-        let row = match stream.into_row().await {
-            Ok(row) => row,
-            Err(error) => panic!("the row should be collectable, and it is not: {error:?}"),
-        };
-        row.is_some()
-    };
-    assert!(
-        !existing_33,
-        "expected the database to not exist before the delete"
-    );
-    eprintln!("[1/{TOTAL}] END starting the mssql container - passed");
-
-    eprintln!("[2/{TOTAL}] BEGIN deleting the database");
-    match try_delete_database_if_exists(DatabaseKind::Mssql, &migration_configuration).await {
-        Ok(value) => value,
-        Err(error) => {
-            panic!("expected deleting a database that does not exist to be a no-op: {error:?}")
-        }
-    }
-    logs_assert(|lines: &[&str]| {
-        const EXPECTED: &str = "DeleteDatabaseIfExistAsync has executed";
-        const LEVEL: &str = " INFO ";
-        let matching: Vec<&&str> = lines
-            .iter()
-            .filter(|line| line.contains(EXPECTED))
-            .collect();
-        if matching.iter().any(|line| line.contains(LEVEL)) {
-            Ok(())
-        } else {
-            Err(format!(
-                "the log should hold {EXPECTED:?} at INFO, and it holds {matching:?}"
-            ))
-        }
-    });
-    assert!(
-        !logs_contain("DeleteDatabaseIfExistAsync executed with error"),
-        "expected no error to be logged when there was nothing to delete"
-    );
-    eprintln!("[2/{TOTAL}] END deleting the database - passed");
-
-    eprintln!("[3/{TOTAL}] BEGIN checking the database");
-    let existing_34 = {
-        let config = match Config::from_ado_string(&connection_string) {
-            Ok(config) => config,
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        let tcp = match TcpStream::connect(config.get_addr()).await {
-            Ok(tcp) => tcp,
-            Err(error) => panic!("mssql should accept a connection, and it does not: {error:?}"),
-        };
-        let mut client = match Client::connect(config, tcp.compat_write()).await {
-            Ok(client) => client,
-            Err(error) => panic!("mssql should start a tds session, and it does not: {error:?}"),
-        };
-        let mut query = Query::new("SELECT 1 FROM sys.databases WHERE name = @P1");
-        query.bind(&database_name);
-        let stream = match query.query(&mut client).await {
-            Ok(stream) => stream,
-            Err(error) => panic!("sys.databases should be readable, and it is not: {error:?}"),
-        };
-        let row = match stream.into_row().await {
-            Ok(row) => row,
-            Err(error) => panic!("the row should be collectable, and it is not: {error:?}"),
-        };
-        row.is_some()
-    };
-    assert!(
-        !existing_34,
-        "expected the database to still not exist afterwards"
-    );
-    eprintln!("[3/{TOTAL}] END checking the database - passed");
+async fn given_there_is_no_mssql_database_when_migrations_run_then_the_log_holds_that_the_database_is_set_up()
+ {
+    let _outcome = mssql::run_the_migrations_on_an_empty_database().await;
+    logs_assert(|lines: &[&str]| check_a_log_line_holds(lines, &[SETUP_DATABASE_SUCCEEDED], DEBUG));
 }
 
 #[cfg(feature = "mssql")]
 #[tokio::test]
 #[traced_test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "each step of the test checks the database before and after the call, so the test reads top to bottom"
-)]
-async fn test_given_mssql_database_with_data_when_migrations_run_then_its_data_is_kept() {
-    // What it asserts.
-    // A new SQL Server container gets a database with a unique name, created up
-    // front with a marker_table in it, and the mssql fixture scripts. Before the
-    // run, the database and marker_table exist, and DbMigrationsRun does not.
-    // The migrations run and succeed, log "setup database executed successfully" and
-    // "migration process executed successfully" at INFO, and log no "setup
-    // database executed with errors". The marker_table still exists, and the
-    // tracking table holds three rows: 20211230_001_CreateDB.sql,
-    // 20211230_002_Script2.sql and 20211231_001_Script1.sql, in that order.
-    const TOTAL: u8 = 4;
+async fn given_there_is_no_mssql_database_when_migrations_run_then_the_log_holds_that_the_first_script_was_run()
+ {
+    let _outcome = mssql::run_the_migrations_on_an_empty_database().await;
+    logs_assert(|lines: &[&str]| {
+        check_a_log_line_holds(lines, &[SCRIPT_WAS_RUN, MSSQL_FIRST_SCRIPT], DEBUG)
+    });
+}
 
-    eprintln!("[1/{TOTAL}] BEGIN starting the mssql container");
-    let (_container, connection_string) = mssql::start_the_container().await;
-    let database_name = {
-        let nanos = match SystemTime::now().duration_since(UNIX_EPOCH) {
-            Ok(duration) => duration.subsec_nanos(),
-            Err(error) => panic!("the clock should be after the epoch, and it is not: {error:?}"),
-        };
-        format!("testmssql{}{nanos}", std::process::id())
-    };
-    let migration_configuration = match MigrationConfiguration::new(
-        connection_string.as_str(),
-        database_name.as_str(),
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/mssql")
-            .join("test_scripts"),
-        Vec::<String>::new(),
-    ) {
-        Ok(value) => value,
-        Err(error) => panic!("invalid migration configuration: {error:?}"),
-    };
-    eprintln!("[1/{TOTAL}] END starting the mssql container - passed");
+#[cfg(feature = "mssql")]
+#[tokio::test]
+#[traced_test]
+async fn given_there_is_no_mssql_database_when_migrations_run_then_the_log_holds_that_the_second_script_was_run()
+ {
+    let _outcome = mssql::run_the_migrations_on_an_empty_database().await;
+    logs_assert(|lines: &[&str]| {
+        check_a_log_line_holds(lines, &[SCRIPT_WAS_RUN, MSSQL_SECOND_SCRIPT], DEBUG)
+    });
+}
 
-    eprintln!("[2/{TOTAL}] BEGIN creating the database with a marker table");
-    mssql::create_the_database(&connection_string, &database_name).await;
-    mssql::execute_in_the_database(
-        &connection_string,
-        &database_name,
-        "CREATE TABLE marker_table (Id int IDENTITY(1,1) PRIMARY KEY)",
+#[cfg(feature = "mssql")]
+#[tokio::test]
+#[traced_test]
+async fn given_there_is_no_mssql_database_when_migrations_run_then_the_log_holds_that_the_migration_process_succeeded()
+ {
+    let _outcome = mssql::run_the_migrations_on_an_empty_database().await;
+    logs_assert(|lines: &[&str]| check_a_log_line_holds(lines, &[MIGRATION_SUCCEEDED], DEBUG));
+}
+
+#[cfg(feature = "mssql")]
+#[tokio::test]
+#[traced_test]
+async fn given_there_is_no_mssql_database_when_migrations_run_then_the_tracking_table_names_both_scripts_in_order()
+ {
+    let outcome = mssql::run_the_migrations_on_an_empty_database().await;
+    let rows =
+        mssql::read_the_tracking_rows(&outcome.connection_string, &outcome.database_name).await;
+    let filenames = filenames_of(&rows);
+    assert_eq!(
+        filenames,
+        [MSSQL_FIRST_SCRIPT, MSSQL_SECOND_SCRIPT],
+        "the tracking table should name {MSSQL_FIRST_SCRIPT} and {MSSQL_SECOND_SCRIPT} in order, and it names {filenames:?}"
+    );
+}
+
+#[cfg(feature = "mssql")]
+#[tokio::test]
+#[traced_test]
+async fn given_there_is_no_mssql_database_when_migrations_run_then_every_tracking_row_is_stamped_during_the_run()
+ {
+    let outcome = mssql::run_the_migrations_on_an_empty_database().await;
+    let rows =
+        mssql::read_the_tracking_rows(&outcome.connection_string, &outcome.database_name).await;
+    assert!(
+        !rows.is_empty()
+            && rows
+                .iter()
+                .all(|row| outcome.action.started_at <= row.executed_at
+                    && row.executed_at <= outcome.action.ended_at),
+        "every tracking row should be stamped during the run, between {} and {}, and the rows are {rows:#?}",
+        outcome.action.started_at,
+        outcome.action.ended_at
+    );
+}
+
+#[cfg(feature = "mssql")]
+#[tokio::test]
+#[traced_test]
+async fn given_there_is_no_mssql_database_when_migrations_run_then_every_tracking_row_carries_the_crate_version()
+ {
+    let outcome = mssql::run_the_migrations_on_an_empty_database().await;
+    let rows =
+        mssql::read_the_tracking_rows(&outcome.connection_string, &outcome.database_name).await;
+    assert!(
+        !rows.is_empty() && rows.iter().all(|row| row.version == CRATE_VERSION),
+        "every tracking row should carry the crate version {CRATE_VERSION}, and the rows are {rows:#?}"
+    );
+}
+
+#[cfg(feature = "mssql")]
+#[tokio::test]
+#[traced_test]
+async fn given_there_is_no_mssql_database_when_migrations_run_then_the_table_of_the_first_script_exists()
+ {
+    let outcome = mssql::run_the_migrations_on_an_empty_database().await;
+    assert!(
+        mssql::table_exists(&outcome.connection_string, &outcome.database_name, BB).await,
+        "{BB} should have been created by {MSSQL_FIRST_SCRIPT}, and it does not exist"
+    );
+}
+
+#[cfg(feature = "mssql")]
+#[tokio::test]
+#[traced_test]
+async fn given_there_is_no_mssql_database_when_migrations_run_then_the_table_of_the_second_script_exists()
+ {
+    let outcome = mssql::run_the_migrations_on_an_empty_database().await;
+    assert!(
+        mssql::table_exists(&outcome.connection_string, &outcome.database_name, AA).await,
+        "{AA} should have been created by {MSSQL_SECOND_SCRIPT}, and it does not exist"
+    );
+}
+
+#[cfg(feature = "mssql")]
+#[tokio::test]
+#[traced_test]
+async fn given_there_is_no_mssql_database_when_migrations_run_then_the_table_of_the_excluded_script_does_not_exist()
+ {
+    let outcome = mssql::run_the_migrations_on_an_empty_database().await;
+    assert!(
+        !mssql::table_exists(
+            &outcome.connection_string,
+            &outcome.database_name,
+            PLACEHOLDER
+        )
+        .await,
+        "{PLACEHOLDER} should not exist because {MSSQL_EXCLUDED_SCRIPT} was excluded, and it exists"
+    );
+}
+
+#[cfg(feature = "mssql")]
+#[tokio::test]
+#[traced_test]
+async fn given_every_mssql_script_is_in_the_tracking_table_when_migrations_run_then_the_run_succeeds()
+ {
+    let (outcome, _first_run) = mssql::run_the_migrations_a_second_time().await;
+    assert_eq!(
+        outcome.action.result,
+        Ok(()),
+        "the second run should succeed, and it reports {:?}",
+        outcome.action.result
+    );
+}
+
+#[cfg(feature = "mssql")]
+#[tokio::test]
+#[traced_test]
+async fn given_every_mssql_script_is_in_the_tracking_table_when_migrations_run_then_the_log_holds_that_the_database_is_set_up()
+ {
+    let (_outcome, _first_run) = mssql::run_the_migrations_a_second_time().await;
+    logs_assert(|lines: &[&str]| {
+        check_log_lines_hold(lines, &[SETUP_DATABASE_SUCCEEDED], DEBUG, 2)
+    });
+}
+
+#[cfg(feature = "mssql")]
+#[tokio::test]
+#[traced_test]
+async fn given_every_mssql_script_is_in_the_tracking_table_when_migrations_run_then_the_log_holds_that_the_tracking_table_is_set_up()
+ {
+    let (_outcome, _first_run) = mssql::run_the_migrations_a_second_time().await;
+    logs_assert(|lines: &[&str]| {
+        check_log_lines_hold(lines, &[SETUP_TRACKING_TABLE_SUCCEEDED], DEBUG, 2)
+    });
+}
+
+#[cfg(feature = "mssql")]
+#[tokio::test]
+#[traced_test]
+async fn given_every_mssql_script_is_in_the_tracking_table_when_migrations_run_then_the_log_holds_that_the_scripts_were_already_run()
+ {
+    let (_outcome, _first_run) = mssql::run_the_migrations_a_second_time().await;
+    logs_assert(|lines: &[&str]| check_a_log_line_holds(lines, &[SCRIPT_WAS_ALREADY_RUN], DEBUG));
+}
+
+#[cfg(feature = "mssql")]
+#[tokio::test]
+#[traced_test]
+async fn given_every_mssql_script_is_in_the_tracking_table_when_migrations_run_then_the_log_holds_that_the_migration_process_succeeded()
+ {
+    let (_outcome, _first_run) = mssql::run_the_migrations_a_second_time().await;
+    logs_assert(|lines: &[&str]| check_log_lines_hold(lines, &[MIGRATION_SUCCEEDED], DEBUG, 2));
+}
+
+#[cfg(feature = "mssql")]
+#[tokio::test]
+#[traced_test]
+async fn given_every_mssql_script_is_in_the_tracking_table_when_migrations_run_then_the_tracking_table_still_names_both_scripts_in_order()
+ {
+    let (outcome, _first_run) = mssql::run_the_migrations_a_second_time().await;
+    let rows =
+        mssql::read_the_tracking_rows(&outcome.connection_string, &outcome.database_name).await;
+    let filenames = filenames_of(&rows);
+    assert_eq!(
+        filenames,
+        [MSSQL_FIRST_SCRIPT, MSSQL_SECOND_SCRIPT],
+        "the tracking table should name {MSSQL_FIRST_SCRIPT} and {MSSQL_SECOND_SCRIPT} in order, and it names {filenames:?}"
+    );
+}
+
+#[cfg(feature = "mssql")]
+#[tokio::test]
+#[traced_test]
+async fn given_every_mssql_script_is_in_the_tracking_table_when_migrations_run_then_every_tracking_row_keeps_the_stamp_of_the_first_run()
+ {
+    let (outcome, first_run) = mssql::run_the_migrations_a_second_time().await;
+    let rows =
+        mssql::read_the_tracking_rows(&outcome.connection_string, &outcome.database_name).await;
+    assert!(
+        !rows.is_empty()
+            && rows
+                .iter()
+                .all(|row| first_run.started_at <= row.executed_at
+                    && row.executed_at <= first_run.ended_at),
+        "every tracking row should be stamped during the first run, between {} and {}, and the rows are {rows:#?}",
+        first_run.started_at,
+        first_run.ended_at
+    );
+}
+
+#[cfg(feature = "mssql")]
+#[tokio::test]
+#[traced_test]
+async fn given_every_mssql_script_is_in_the_tracking_table_when_migrations_run_then_the_table_of_the_first_script_still_exists()
+ {
+    let (outcome, _first_run) = mssql::run_the_migrations_a_second_time().await;
+    assert!(
+        mssql::table_exists(&outcome.connection_string, &outcome.database_name, BB).await,
+        "{BB} should have been created by {MSSQL_FIRST_SCRIPT}, and it does not exist"
+    );
+}
+
+#[cfg(feature = "mssql")]
+#[tokio::test]
+#[traced_test]
+async fn given_every_mssql_script_is_in_the_tracking_table_when_migrations_run_then_the_table_of_the_second_script_still_exists()
+ {
+    let (outcome, _first_run) = mssql::run_the_migrations_a_second_time().await;
+    assert!(
+        mssql::table_exists(&outcome.connection_string, &outcome.database_name, AA).await,
+        "{AA} should have been created by {MSSQL_SECOND_SCRIPT}, and it does not exist"
+    );
+}
+
+#[cfg(feature = "mssql")]
+#[tokio::test]
+#[traced_test]
+async fn given_every_mssql_script_is_in_the_tracking_table_when_migrations_run_then_the_table_of_the_excluded_script_does_not_exist()
+ {
+    let (outcome, _first_run) = mssql::run_the_migrations_a_second_time().await;
+    assert!(
+        !mssql::table_exists(
+            &outcome.connection_string,
+            &outcome.database_name,
+            PLACEHOLDER
+        )
+        .await,
+        "{PLACEHOLDER} should not exist because {MSSQL_EXCLUDED_SCRIPT} was excluded, and it exists"
+    );
+}
+
+#[cfg(feature = "mssql")]
+#[tokio::test]
+#[traced_test]
+async fn given_cancel_flag_is_set_and_there_is_no_mssql_database_when_migrations_run_then_the_run_succeeds()
+ {
+    let outcome = mssql::run_the_migrations_with_the_cancel_flag_set().await;
+    assert_eq!(
+        outcome.action.result,
+        Ok(()),
+        "the cancelled run should succeed, and it reports {:?}",
+        outcome.action.result
+    );
+}
+
+#[cfg(feature = "mssql")]
+#[tokio::test]
+#[traced_test]
+async fn given_cancel_flag_is_set_and_there_is_no_mssql_database_when_migrations_run_then_the_log_warns_that_the_run_was_cancelled_from_the_outside()
+ {
+    let _outcome = mssql::run_the_migrations_with_the_cancel_flag_set().await;
+    logs_assert(|lines: &[&str]| {
+        check_a_log_line_holds(lines, &[CANCELLED_FROM_THE_OUTSIDE], WARN)
+    });
+}
+
+#[cfg(feature = "mssql")]
+#[tokio::test]
+#[traced_test]
+async fn given_cancel_flag_is_set_and_there_is_no_mssql_database_when_migrations_run_then_the_database_is_not_created()
+ {
+    let outcome = mssql::run_the_migrations_with_the_cancel_flag_set().await;
+    assert!(
+        !mssql::database_exists(&outcome.connection_string, &outcome.database_name).await,
+        "the database should not be created, because the run was cancelled before any set-up ran, and it exists"
+    );
+}
+
+#[cfg(feature = "mssql")]
+#[tokio::test]
+#[traced_test]
+async fn given_failing_mssql_script_when_migrations_run_then_the_run_reports_that_the_migration_process_failed()
+ {
+    let outcome = mssql::run_the_migrations_with_a_failing_script().await;
+    assert_eq!(
+        outcome.action.result,
+        Err(MIGRATION_FAILED.to_string()),
+        "the run should report {MIGRATION_FAILED:?}, and it reports {:?}",
+        outcome.action.result
+    );
+}
+
+#[cfg(feature = "mssql")]
+#[tokio::test]
+#[traced_test]
+async fn given_failing_mssql_script_when_migrations_run_then_the_log_reports_the_failed_migration_process_as_an_error()
+ {
+    let _outcome = mssql::run_the_migrations_with_a_failing_script().await;
+    logs_assert(|lines: &[&str]| check_a_log_line_holds(lines, &[MIGRATION_FAILED], ERROR));
+}
+
+#[cfg(feature = "mssql")]
+#[tokio::test]
+#[traced_test]
+async fn given_failing_mssql_script_when_migrations_run_then_the_log_reports_the_failing_script_as_an_error()
+ {
+    let _outcome = mssql::run_the_migrations_with_a_failing_script().await;
+    logs_assert(|lines: &[&str]| check_a_log_line_holds(lines, &[SCRIPT_FAILED], ERROR));
+}
+
+#[cfg(feature = "mssql")]
+#[tokio::test]
+#[traced_test]
+async fn given_failing_mssql_script_when_migrations_run_then_the_log_warns_that_the_later_script_was_skipped()
+ {
+    let _outcome = mssql::run_the_migrations_with_a_failing_script().await;
+    logs_assert(|lines: &[&str]| check_a_log_line_holds(lines, &[SCRIPT_WAS_SKIPPED], WARN));
+}
+
+#[cfg(feature = "mssql")]
+#[tokio::test]
+#[traced_test]
+async fn given_failing_mssql_script_when_migrations_run_then_the_tracking_table_names_only_the_good_script()
+ {
+    let outcome = mssql::run_the_migrations_with_a_failing_script().await;
+    let rows =
+        mssql::read_the_tracking_rows(&outcome.connection_string, &outcome.database_name).await;
+    let filenames = filenames_of(&rows);
+    const MSSQL_GOOD_SCRIPT: &str = "20220101_001_GoodScript.sql";
+    assert_eq!(
+        filenames,
+        [MSSQL_GOOD_SCRIPT],
+        "the tracking table should name only {MSSQL_GOOD_SCRIPT}, and it names {filenames:?}"
+    );
+}
+
+#[cfg(feature = "mssql")]
+#[tokio::test]
+#[traced_test]
+async fn given_failing_mssql_script_when_migrations_run_then_the_tracking_row_is_stamped_during_the_run()
+ {
+    let outcome = mssql::run_the_migrations_with_a_failing_script().await;
+    let rows =
+        mssql::read_the_tracking_rows(&outcome.connection_string, &outcome.database_name).await;
+    assert!(
+        !rows.is_empty()
+            && rows
+                .iter()
+                .all(|row| outcome.action.started_at <= row.executed_at
+                    && row.executed_at <= outcome.action.ended_at),
+        "every tracking row should be stamped during the run, between {} and {}, and the rows are {rows:#?}",
+        outcome.action.started_at,
+        outcome.action.ended_at
+    );
+}
+
+#[cfg(feature = "mssql")]
+#[tokio::test]
+#[traced_test]
+async fn given_failing_mssql_script_when_migrations_run_then_the_tracking_row_carries_the_crate_version()
+ {
+    let outcome = mssql::run_the_migrations_with_a_failing_script().await;
+    let rows =
+        mssql::read_the_tracking_rows(&outcome.connection_string, &outcome.database_name).await;
+    assert!(
+        !rows.is_empty() && rows.iter().all(|row| row.version == CRATE_VERSION),
+        "every tracking row should carry the crate version {CRATE_VERSION}, and the rows are {rows:#?}"
+    );
+}
+
+#[cfg(feature = "mssql")]
+#[tokio::test]
+#[traced_test]
+async fn given_failing_mssql_script_when_migrations_run_then_only_the_tracking_table_and_the_table_of_the_good_script_exist()
+ {
+    let outcome = mssql::run_the_migrations_with_a_failing_script().await;
+    let tables = mssql::read_the_tables(&outcome.connection_string, &outcome.database_name).await;
+    assert_eq!(
+        tables,
+        [MSSQL_TRACKING_TABLE, "goodtable"],
+        "the tables should be the tracking table and the table of the good script, because the broken script created nothing and the skipped script did not run, and they are {tables:?}"
+    );
+}
+
+#[cfg(feature = "mssql")]
+#[tokio::test]
+#[traced_test]
+async fn given_mssql_scripts_directory_does_not_exist_when_migrations_run_then_the_run_reports_that_the_scripts_could_not_be_loaded()
+ {
+    let outcome = mssql::run_the_migrations_with_a_missing_scripts_directory().await;
+    assert_eq!(
+        outcome.action.result,
+        Err(SCRIPTS_NOT_LOADED.to_string()),
+        "the run should report {SCRIPTS_NOT_LOADED:?}, and it reports {:?}",
+        outcome.action.result
+    );
+}
+
+#[cfg(feature = "mssql")]
+#[tokio::test]
+#[traced_test]
+async fn given_mssql_scripts_directory_does_not_exist_when_migrations_run_then_the_log_reports_that_the_scripts_could_not_be_loaded_as_an_error()
+ {
+    let _outcome = mssql::run_the_migrations_with_a_missing_scripts_directory().await;
+    logs_assert(|lines: &[&str]| check_a_log_line_holds(lines, &[SCRIPTS_NOT_LOADED], ERROR));
+}
+
+#[cfg(feature = "mssql")]
+#[tokio::test]
+#[traced_test]
+async fn given_mssql_scripts_directory_does_not_exist_when_migrations_run_then_the_log_reports_the_failed_migration_process_as_an_error()
+ {
+    let _outcome = mssql::run_the_migrations_with_a_missing_scripts_directory().await;
+    logs_assert(|lines: &[&str]| check_a_log_line_holds(lines, &[MIGRATION_FAILED], ERROR));
+}
+
+#[cfg(feature = "mssql")]
+#[tokio::test]
+#[traced_test]
+async fn given_mssql_scripts_directory_does_not_exist_when_migrations_run_then_the_log_holds_no_script_that_was_run()
+ {
+    let _outcome = mssql::run_the_migrations_with_a_missing_scripts_directory().await;
+    assert!(
+        !logs_contain(SCRIPT_WAS_RUN),
+        "the log should not hold {SCRIPT_WAS_RUN:?}, and it does"
+    );
+}
+
+#[cfg(feature = "mssql")]
+#[tokio::test]
+#[traced_test]
+async fn given_mssql_scripts_directory_does_not_exist_when_migrations_run_then_the_database_exists()
+{
+    let outcome = mssql::run_the_migrations_with_a_missing_scripts_directory().await;
+    assert!(
+        mssql::database_exists(&outcome.connection_string, &outcome.database_name).await,
+        "the database should exist, because it is created before the scripts are loaded, and it does not"
+    );
+}
+
+#[cfg(feature = "mssql")]
+#[tokio::test]
+#[traced_test]
+async fn given_mssql_scripts_directory_does_not_exist_when_migrations_run_then_only_the_tracking_table_exists()
+ {
+    let outcome = mssql::run_the_migrations_with_a_missing_scripts_directory().await;
+    let tables = mssql::read_the_tables(&outcome.connection_string, &outcome.database_name).await;
+    assert_eq!(
+        tables,
+        [MSSQL_TRACKING_TABLE],
+        "the tables should be only the tracking table, because no script ran, and they are {tables:?}"
+    );
+}
+
+#[cfg(feature = "mssql")]
+#[tokio::test]
+#[traced_test]
+async fn given_mssql_scripts_directory_does_not_exist_when_migrations_run_then_the_tracking_table_is_empty()
+ {
+    let outcome = mssql::run_the_migrations_with_a_missing_scripts_directory().await;
+    let rows =
+        mssql::read_the_tracking_rows(&outcome.connection_string, &outcome.database_name).await;
+    assert!(
+        rows.is_empty(),
+        "the tracking table should be empty, and it holds {rows:#?}"
+    );
+}
+
+#[cfg(feature = "mssql")]
+#[tokio::test]
+#[traced_test]
+async fn given_mssql_database_is_offline_when_migrations_run_then_the_run_reports_that_the_tracking_table_could_not_be_set_up()
+ {
+    let outcome = mssql::run_the_migrations_on_an_offline_database().await;
+    assert_eq!(
+        outcome.action.result,
+        Err(SETUP_TRACKING_TABLE_FAILED.to_string()),
+        "the run should report {SETUP_TRACKING_TABLE_FAILED:?}, and it reports {:?}",
+        outcome.action.result
+    );
+}
+
+#[cfg(feature = "mssql")]
+#[tokio::test]
+#[traced_test]
+async fn given_mssql_database_is_offline_when_migrations_run_then_the_log_reports_that_the_tracking_table_could_not_be_set_up_as_an_error()
+ {
+    let _outcome = mssql::run_the_migrations_on_an_offline_database().await;
+    logs_assert(|lines: &[&str]| {
+        check_a_log_line_holds(lines, &[SETUP_TRACKING_TABLE_FAILED], ERROR)
+    });
+}
+
+#[cfg(feature = "mssql")]
+#[tokio::test]
+#[traced_test]
+async fn given_mssql_database_is_offline_when_migrations_run_then_the_log_holds_that_the_database_is_set_up()
+ {
+    let _outcome = mssql::run_the_migrations_on_an_offline_database().await;
+    logs_assert(|lines: &[&str]| check_a_log_line_holds(lines, &[SETUP_DATABASE_SUCCEEDED], DEBUG));
+}
+
+#[cfg(feature = "mssql")]
+#[tokio::test]
+#[traced_test]
+async fn given_mssql_database_is_offline_when_migrations_run_then_the_log_reports_the_failed_migration_process_as_an_error()
+ {
+    let _outcome = mssql::run_the_migrations_on_an_offline_database().await;
+    logs_assert(|lines: &[&str]| check_a_log_line_holds(lines, &[MIGRATION_FAILED], ERROR));
+}
+
+#[cfg(feature = "mssql")]
+#[tokio::test]
+#[traced_test]
+async fn given_mssql_database_is_offline_when_migrations_run_then_the_log_holds_no_successful_tracking_table_set_up()
+ {
+    let _outcome = mssql::run_the_migrations_on_an_offline_database().await;
+    assert!(
+        !logs_contain(SETUP_TRACKING_TABLE_SUCCEEDED),
+        "the log should not hold {SETUP_TRACKING_TABLE_SUCCEEDED:?}, and it does"
+    );
+}
+
+#[cfg(feature = "mssql")]
+#[tokio::test]
+#[traced_test]
+async fn given_mssql_database_is_offline_when_migrations_run_then_the_log_holds_no_script_that_was_run()
+ {
+    let _outcome = mssql::run_the_migrations_on_an_offline_database().await;
+    assert!(
+        !logs_contain(SCRIPT_WAS_RUN),
+        "the log should not hold {SCRIPT_WAS_RUN:?}, and it does"
+    );
+}
+
+#[cfg(feature = "mssql")]
+#[tokio::test]
+#[traced_test]
+async fn given_mssql_database_is_offline_when_migrations_run_then_the_database_is_still_offline() {
+    let outcome = mssql::run_the_migrations_on_an_offline_database().await;
+    assert!(
+        !mssql::database_is_online(&outcome.connection_string, &outcome.database_name).await,
+        "the database should still be offline after the run, and it is online"
+    );
+}
+
+#[cfg(feature = "mssql")]
+#[tokio::test]
+#[traced_test]
+async fn given_mssql_database_is_offline_when_migrations_run_then_the_tracking_table_does_not_exist()
+ {
+    let outcome = mssql::run_the_migrations_on_an_offline_database().await;
+    mssql::set_whether_the_database_is_online(
+        &outcome.connection_string,
+        &outcome.database_name,
+        true,
     )
     .await;
-    let existing_35 = {
-        let config = match Config::from_ado_string(&connection_string) {
-            Ok(config) => config,
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        let tcp = match TcpStream::connect(config.get_addr()).await {
-            Ok(tcp) => tcp,
-            Err(error) => panic!("mssql should accept a connection, and it does not: {error:?}"),
-        };
-        let mut client = match Client::connect(config, tcp.compat_write()).await {
-            Ok(client) => client,
-            Err(error) => panic!("mssql should start a tds session, and it does not: {error:?}"),
-        };
-        let mut query = Query::new("SELECT 1 FROM sys.databases WHERE name = @P1");
-        query.bind(&database_name);
-        let stream = match query.query(&mut client).await {
-            Ok(stream) => stream,
-            Err(error) => panic!("sys.databases should be readable, and it is not: {error:?}"),
-        };
-        let row = match stream.into_row().await {
-            Ok(row) => row,
-            Err(error) => panic!("the row should be collectable, and it is not: {error:?}"),
-        };
-        row.is_some()
-    };
     assert!(
-        existing_35,
-        "expected the database to exist before the migration run"
+        !mssql::table_exists(
+            &outcome.connection_string,
+            &outcome.database_name,
+            MSSQL_TRACKING_TABLE
+        )
+        .await,
+        "the tracking table should not exist, and it does"
     );
-    let table_existing_18 = {
-        let mut config = match Config::from_ado_string(&connection_string) {
-            Ok(config) => config,
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        config.database(&database_name);
-        let tcp = match TcpStream::connect(config.get_addr()).await {
-            Ok(tcp) => tcp,
-            Err(error) => panic!("mssql should accept a connection, and it does not: {error:?}"),
-        };
-        let mut client = match Client::connect(config, tcp.compat_write()).await {
-            Ok(client) => client,
-            Err(error) => panic!("mssql should start a tds session, and it does not: {error:?}"),
-        };
-        let mut query = Query::new("SELECT 1 FROM sysobjects WHERE name = @P1 AND xtype = 'U'");
-        query.bind("marker_table");
-        let stream = match query.query(&mut client).await {
-            Ok(stream) => stream,
-            Err(error) => panic!("sysobjects should be readable, and it is not: {error:?}"),
-        };
-        let row = match stream.into_row().await {
-            Ok(row) => row,
-            Err(error) => panic!("the row should be collectable, and it is not: {error:?}"),
-        };
-        row.is_some()
-    };
-    assert!(
-        table_existing_18,
-        "expected the marker table to exist before the run"
-    );
-    let table_existing_19 = {
-        let mut config = match Config::from_ado_string(&connection_string) {
-            Ok(config) => config,
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        config.database(&database_name);
-        let tcp = match TcpStream::connect(config.get_addr()).await {
-            Ok(tcp) => tcp,
-            Err(error) => panic!("mssql should accept a connection, and it does not: {error:?}"),
-        };
-        let mut client = match Client::connect(config, tcp.compat_write()).await {
-            Ok(client) => client,
-            Err(error) => panic!("mssql should start a tds session, and it does not: {error:?}"),
-        };
-        let mut query = Query::new("SELECT 1 FROM sysobjects WHERE name = @P1 AND xtype = 'U'");
-        query.bind("DbMigrationsRun");
-        let stream = match query.query(&mut client).await {
-            Ok(stream) => stream,
-            Err(error) => panic!("sysobjects should be readable, and it is not: {error:?}"),
-        };
-        let row = match stream.into_row().await {
-            Ok(row) => row,
-            Err(error) => panic!("the row should be collectable, and it is not: {error:?}"),
-        };
-        row.is_some()
-    };
-    assert!(
-        !table_existing_19,
-        "expected no tracking table before the run"
-    );
-    eprintln!("[2/{TOTAL}] END creating the database with a marker table - passed");
+}
 
-    eprintln!("[3/{TOTAL}] BEGIN running the migrations");
-    match try_apply_migrations(
-        DatabaseKind::Mssql,
-        &migration_configuration,
-        &AtomicBool::new(false),
+#[cfg(feature = "mssql")]
+#[tokio::test]
+#[traced_test]
+async fn given_mssql_database_is_offline_when_migrations_run_then_no_table_exists() {
+    let outcome = mssql::run_the_migrations_on_an_offline_database().await;
+    mssql::set_whether_the_database_is_online(
+        &outcome.connection_string,
+        &outcome.database_name,
+        true,
     )
-    .await
-    {
-        Ok(value) => value,
-        Err(error) => panic!(
-            "expected the migration run to succeed against an already existing database: {error:?}"
-        ),
-    }
-    logs_assert(|lines: &[&str]| {
-        const EXPECTED: &str = "setup database executed successfully";
-        const LEVEL: &str = " INFO ";
-        let matching: Vec<&&str> = lines
-            .iter()
-            .filter(|line| line.contains(EXPECTED))
-            .collect();
-        if matching.iter().any(|line| line.contains(LEVEL)) {
-            Ok(())
-        } else {
-            Err(format!(
-                "the log should hold {EXPECTED:?} at INFO, and it holds {matching:?}"
-            ))
-        }
-    });
-    logs_assert(|lines: &[&str]| {
-        const EXPECTED: &str = "migration process executed successfully";
-        const LEVEL: &str = " INFO ";
-        let matching: Vec<&&str> = lines
-            .iter()
-            .filter(|line| line.contains(EXPECTED))
-            .collect();
-        if matching.iter().any(|line| line.contains(LEVEL)) {
-            Ok(())
-        } else {
-            Err(format!(
-                "the log should hold {EXPECTED:?} at INFO, and it holds {matching:?}"
-            ))
-        }
-    });
+    .await;
+    let tables = mssql::read_the_tables(&outcome.connection_string, &outcome.database_name).await;
     assert!(
-        !logs_contain("setup database executed with errors"),
-        "expected no error for a database that was already there"
+        tables.is_empty(),
+        "no table should exist, because the tracking table was not created and no script ran, and they are {tables:?}"
     );
-    eprintln!("[3/{TOTAL}] END running the migrations - passed");
+}
 
-    eprintln!("[4/{TOTAL}] BEGIN checking the marker table and the tracking table");
-    let table_existing_20 = {
-        let mut config = match Config::from_ado_string(&connection_string) {
-            Ok(config) => config,
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        config.database(&database_name);
-        let tcp = match TcpStream::connect(config.get_addr()).await {
-            Ok(tcp) => tcp,
-            Err(error) => panic!("mssql should accept a connection, and it does not: {error:?}"),
-        };
-        let mut client = match Client::connect(config, tcp.compat_write()).await {
-            Ok(client) => client,
-            Err(error) => panic!("mssql should start a tds session, and it does not: {error:?}"),
-        };
-        let mut query = Query::new("SELECT 1 FROM sysobjects WHERE name = @P1 AND xtype = 'U'");
-        query.bind("marker_table");
-        let stream = match query.query(&mut client).await {
-            Ok(stream) => stream,
-            Err(error) => panic!("sysobjects should be readable, and it is not: {error:?}"),
-        };
-        let row = match stream.into_row().await {
-            Ok(row) => row,
-            Err(error) => panic!("the row should be collectable, and it is not: {error:?}"),
-        };
-        row.is_some()
-    };
-    assert!(
-        table_existing_20,
-        "expected the pre-existing table to survive — the database must not be recreated"
+#[cfg(feature = "mssql")]
+#[tokio::test]
+#[traced_test]
+async fn given_there_is_no_mssql_database_when_delete_runs_then_the_delete_succeeds() {
+    let outcome = mssql::delete_a_database_that_does_not_exist().await;
+    assert_eq!(
+        outcome.action.result,
+        Ok(()),
+        "the delete should succeed, and it reports {:?}",
+        outcome.action.result
     );
-    let rows = {
-        let mut config = match Config::from_ado_string(&connection_string) {
-            Ok(config) => config,
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        config.database(&database_name);
-        let tcp = match TcpStream::connect(config.get_addr()).await {
-            Ok(tcp) => tcp,
-            Err(error) => panic!("mssql should accept a connection, and it does not: {error:?}"),
-        };
-        let mut client = match Client::connect(config, tcp.compat_write()).await {
-            Ok(client) => client,
-            Err(error) => panic!("mssql should start a tds session, and it does not: {error:?}"),
-        };
-        let stream = match client
-            .simple_query("SELECT Filename, ExecutedAt, Version FROM DbMigrationsRun ORDER BY Id")
-            .await
-        {
-            Ok(stream) => stream,
-            Err(error) => panic!("the tracking table should be readable, and it is not: {error:?}"),
-        };
-        let rows = match stream.into_first_result().await {
-            Ok(rows) => rows,
-            Err(error) => {
-                panic!("the tracking rows should be collectable, and they are not: {error:?}")
-            }
-        };
-        let mut tracking_rows = Vec::with_capacity(rows.len());
-        for row in rows {
-            let Some(filename) = row.get::<&str, _>("Filename") else {
-                panic!("every tracking row should carry a Filename, and one does not");
-            };
-            let Some(executed_at) = row.get::<OffsetDateTime, _>("ExecutedAt") else {
-                panic!("every tracking row should carry an ExecutedAt, and one does not");
-            };
-            let Some(version) = row.get::<&str, _>("Version") else {
-                panic!("every tracking row should carry a Version, and one does not");
-            };
-            tracking_rows.push((filename.to_string(), executed_at, version.to_string()));
-        }
-        tracking_rows
-    };
-    let filenames: Vec<&str> = rows
-        .iter()
-        .map(|tracking_row| tracking_row.0.as_str())
-        .collect();
+}
+
+#[cfg(feature = "mssql")]
+#[tokio::test]
+#[traced_test]
+async fn given_there_is_no_mssql_database_when_delete_runs_then_the_log_holds_that_the_delete_has_executed()
+ {
+    let _outcome = mssql::delete_a_database_that_does_not_exist().await;
+    logs_assert(|lines: &[&str]| check_a_log_line_holds(lines, &[DELETE_SUCCEEDED], DEBUG));
+}
+
+#[cfg(feature = "mssql")]
+#[tokio::test]
+#[traced_test]
+async fn given_there_is_no_mssql_database_when_delete_runs_then_the_log_holds_no_delete_error() {
+    let _outcome = mssql::delete_a_database_that_does_not_exist().await;
+    assert!(
+        !logs_contain(DELETE_FAILED),
+        "the log should not hold {DELETE_FAILED:?}, and it does"
+    );
+}
+
+#[cfg(feature = "mssql")]
+#[tokio::test]
+#[traced_test]
+async fn given_there_is_no_mssql_database_when_delete_runs_then_the_database_still_does_not_exist()
+{
+    let outcome = mssql::delete_a_database_that_does_not_exist().await;
+    assert!(
+        !mssql::database_exists(&outcome.connection_string, &outcome.database_name).await,
+        "the database should still not exist after the delete, and it exists"
+    );
+}
+
+#[cfg(feature = "mssql")]
+#[tokio::test]
+#[traced_test]
+async fn given_mssql_database_with_data_when_migrations_run_then_the_run_succeeds() {
+    let outcome = mssql::run_the_migrations_on_a_database_with_data().await;
+    assert_eq!(
+        outcome.action.result,
+        Ok(()),
+        "the run against an existing database should succeed, and it reports {:?}",
+        outcome.action.result
+    );
+}
+
+#[cfg(feature = "mssql")]
+#[tokio::test]
+#[traced_test]
+async fn given_mssql_database_with_data_when_migrations_run_then_the_log_holds_that_the_database_is_set_up()
+ {
+    let _outcome = mssql::run_the_migrations_on_a_database_with_data().await;
+    logs_assert(|lines: &[&str]| check_a_log_line_holds(lines, &[SETUP_DATABASE_SUCCEEDED], DEBUG));
+}
+
+#[cfg(feature = "mssql")]
+#[tokio::test]
+#[traced_test]
+async fn given_mssql_database_with_data_when_migrations_run_then_the_log_holds_that_the_migration_process_succeeded()
+ {
+    let _outcome = mssql::run_the_migrations_on_a_database_with_data().await;
+    logs_assert(|lines: &[&str]| check_a_log_line_holds(lines, &[MIGRATION_SUCCEEDED], DEBUG));
+}
+
+#[cfg(feature = "mssql")]
+#[tokio::test]
+#[traced_test]
+async fn given_mssql_database_with_data_when_migrations_run_then_the_log_holds_no_database_set_up_error()
+ {
+    let _outcome = mssql::run_the_migrations_on_a_database_with_data().await;
+    assert!(
+        !logs_contain(SETUP_DATABASE_FAILED),
+        "the log should not hold {SETUP_DATABASE_FAILED:?}, and it does"
+    );
+}
+
+#[cfg(feature = "mssql")]
+#[tokio::test]
+#[traced_test]
+async fn given_mssql_database_with_data_when_migrations_run_then_its_data_is_kept() {
+    let outcome = mssql::run_the_migrations_on_a_database_with_data().await;
+    assert!(
+        mssql::table_exists(
+            &outcome.connection_string,
+            &outcome.database_name,
+            MARKER_TABLE
+        )
+        .await,
+        "the table that was there before the run should be kept, because the database must not be created again, and it is gone"
+    );
+}
+
+#[cfg(feature = "mssql")]
+#[tokio::test]
+#[traced_test]
+async fn given_mssql_database_with_data_when_migrations_run_then_the_tracking_table_names_all_three_scripts_in_order()
+ {
+    let outcome = mssql::run_the_migrations_on_a_database_with_data().await;
+    let rows =
+        mssql::read_the_tracking_rows(&outcome.connection_string, &outcome.database_name).await;
+    let filenames = filenames_of(&rows);
     assert_eq!(
         filenames,
         [
-            "20211230_001_CreateDB.sql",
-            "20211230_002_Script2.sql",
-            "20211231_001_Script1.sql",
+            MSSQL_EXCLUDED_SCRIPT,
+            MSSQL_FIRST_SCRIPT,
+            MSSQL_SECOND_SCRIPT
         ],
-        "expected all three fixture scripts to be tracked in order, got {rows:#?}"
+        "the tracking table should name {MSSQL_EXCLUDED_SCRIPT}, {MSSQL_FIRST_SCRIPT} and {MSSQL_SECOND_SCRIPT} in order, and it names {filenames:?}"
     );
-    eprintln!("[4/{TOTAL}] END checking the marker table and the tracking table - passed");
 }
 
 #[cfg(feature = "mssql")]
 #[tokio::test]
 #[traced_test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "each step of the test checks the database before and after the call, so the test reads top to bottom"
-)]
-async fn test_given_mssql_database_name_with_a_quote_and_a_bracket_when_migrations_run_then_every_script_is_applied()
+async fn given_there_is_no_mssql_database_with_a_quote_and_a_bracket_in_its_name_when_delete_runs_then_the_delete_succeeds()
  {
-    // What it asserts.
-    // A new SQL Server container gets a database name that ends in
-    // ]o'brien, and the mssql fixture scripts with
-    // 20211230_001_CreateDB.sql excluded. The database does not exist
-    // before the delete. The delete succeeds, and the database still does
-    // not exist after it. The migrations run and succeed, and log
-    // "migration process executed successfully" at INFO. The database then
-    // exists, and the tracking table holds 20211230_002_Script2.sql and
-    // 20211231_001_Script1.sql, in that order. A second delete succeeds,
-    // and the database no longer exists.
-    const TOTAL: u8 = 5;
-
-    eprintln!("[1/{TOTAL}] BEGIN starting the mssql container");
-    let (_container, connection_string) = mssql::start_the_container().await;
-    eprintln!("[1/{TOTAL}] END starting the mssql container - passed");
-
-    eprintln!("[2/{TOTAL}] BEGIN deleting the database");
-    let database_name = format!("{}]o'brien", {
-        let nanos = match SystemTime::now().duration_since(UNIX_EPOCH) {
-            Ok(duration) => duration.subsec_nanos(),
-            Err(error) => panic!("the clock should be after the epoch, and it is not: {error:?}"),
-        };
-        format!("testmssql{}{nanos}", std::process::id())
-    });
-    let existing_36 = {
-        let config = match Config::from_ado_string(&connection_string) {
-            Ok(config) => config,
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        let tcp = match TcpStream::connect(config.get_addr()).await {
-            Ok(tcp) => tcp,
-            Err(error) => panic!("mssql should accept a connection, and it does not: {error:?}"),
-        };
-        let mut client = match Client::connect(config, tcp.compat_write()).await {
-            Ok(client) => client,
-            Err(error) => panic!("mssql should start a tds session, and it does not: {error:?}"),
-        };
-        let mut query = Query::new("SELECT 1 FROM sys.databases WHERE name = @P1");
-        query.bind(&database_name);
-        let stream = match query.query(&mut client).await {
-            Ok(stream) => stream,
-            Err(error) => panic!("sys.databases should be readable, and it is not: {error:?}"),
-        };
-        let row = match stream.into_row().await {
-            Ok(row) => row,
-            Err(error) => panic!("the row should be collectable, and it is not: {error:?}"),
-        };
-        row.is_some()
-    };
-    assert!(
-        !existing_36,
-        "expected the database to not exist before the delete"
-    );
-    let migration_configuration = match MigrationConfiguration::new(
-        connection_string.as_str(),
-        database_name.as_str(),
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/mssql")
-            .join("test_scripts"),
-        ["20211230_001_CreateDB.sql".to_string()],
-    ) {
-        Ok(value) => value,
-        Err(error) => panic!("invalid migration configuration: {error:?}"),
-    };
-    match try_delete_database_if_exists(DatabaseKind::Mssql, &migration_configuration).await {
-        Ok(value) => value,
-        Err(error) => panic!(
-            "expected the delete to succeed for a name with a quote and a bracket: {error:?}"
-        ),
-    }
-    let existing_37 = {
-        let config = match Config::from_ado_string(&connection_string) {
-            Ok(config) => config,
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        let tcp = match TcpStream::connect(config.get_addr()).await {
-            Ok(tcp) => tcp,
-            Err(error) => panic!("mssql should accept a connection, and it does not: {error:?}"),
-        };
-        let mut client = match Client::connect(config, tcp.compat_write()).await {
-            Ok(client) => client,
-            Err(error) => panic!("mssql should start a tds session, and it does not: {error:?}"),
-        };
-        let mut query = Query::new("SELECT 1 FROM sys.databases WHERE name = @P1");
-        query.bind(&database_name);
-        let stream = match query.query(&mut client).await {
-            Ok(stream) => stream,
-            Err(error) => panic!("sys.databases should be readable, and it is not: {error:?}"),
-        };
-        let row = match stream.into_row().await {
-            Ok(row) => row,
-            Err(error) => panic!("the row should be collectable, and it is not: {error:?}"),
-        };
-        row.is_some()
-    };
-    assert!(
-        !existing_37,
-        "expected the database to not exist after the delete, before the run"
-    );
-    eprintln!("[2/{TOTAL}] END deleting the database - passed");
-
-    eprintln!("[3/{TOTAL}] BEGIN running the migrations");
-    match try_apply_migrations(
-        DatabaseKind::Mssql,
-        &migration_configuration,
-        &AtomicBool::new(false),
-    )
-    .await
-    {
-        Ok(value) => value,
-        Err(error) => panic!(
-            "expected the migration run to succeed for a name with a quote and a bracket: {error:?}"
-        ),
-    }
-    logs_assert(|lines: &[&str]| {
-        const EXPECTED: &str = "migration process executed successfully";
-        const LEVEL: &str = " INFO ";
-        let matching: Vec<&&str> = lines
-            .iter()
-            .filter(|line| line.contains(EXPECTED))
-            .collect();
-        if matching.iter().any(|line| line.contains(LEVEL)) {
-            Ok(())
-        } else {
-            Err(format!(
-                "the log should hold {EXPECTED:?} at INFO, and it holds {matching:?}"
-            ))
-        }
-    });
-    eprintln!("[3/{TOTAL}] END running the migrations - passed");
-
-    eprintln!("[4/{TOTAL}] BEGIN checking the database and the tracking table");
-    let existing_38 = {
-        let config = match Config::from_ado_string(&connection_string) {
-            Ok(config) => config,
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        let tcp = match TcpStream::connect(config.get_addr()).await {
-            Ok(tcp) => tcp,
-            Err(error) => panic!("mssql should accept a connection, and it does not: {error:?}"),
-        };
-        let mut client = match Client::connect(config, tcp.compat_write()).await {
-            Ok(client) => client,
-            Err(error) => panic!("mssql should start a tds session, and it does not: {error:?}"),
-        };
-        let mut query = Query::new("SELECT 1 FROM sys.databases WHERE name = @P1");
-        query.bind(&database_name);
-        let stream = match query.query(&mut client).await {
-            Ok(stream) => stream,
-            Err(error) => panic!("sys.databases should be readable, and it is not: {error:?}"),
-        };
-        let row = match stream.into_row().await {
-            Ok(row) => row,
-            Err(error) => panic!("the row should be collectable, and it is not: {error:?}"),
-        };
-        row.is_some()
-    };
-    assert!(existing_38, "expected the run to create the database");
-    let rows = {
-        let mut config = match Config::from_ado_string(&connection_string) {
-            Ok(config) => config,
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        config.database(&database_name);
-        let tcp = match TcpStream::connect(config.get_addr()).await {
-            Ok(tcp) => tcp,
-            Err(error) => panic!("mssql should accept a connection, and it does not: {error:?}"),
-        };
-        let mut client = match Client::connect(config, tcp.compat_write()).await {
-            Ok(client) => client,
-            Err(error) => panic!("mssql should start a tds session, and it does not: {error:?}"),
-        };
-        let stream = match client
-            .simple_query("SELECT Filename, ExecutedAt, Version FROM DbMigrationsRun ORDER BY Id")
-            .await
-        {
-            Ok(stream) => stream,
-            Err(error) => panic!("the tracking table should be readable, and it is not: {error:?}"),
-        };
-        let rows = match stream.into_first_result().await {
-            Ok(rows) => rows,
-            Err(error) => {
-                panic!("the tracking rows should be collectable, and they are not: {error:?}")
-            }
-        };
-        let mut tracking_rows = Vec::with_capacity(rows.len());
-        for row in rows {
-            let Some(filename) = row.get::<&str, _>("Filename") else {
-                panic!("every tracking row should carry a Filename, and one does not");
-            };
-            let Some(executed_at) = row.get::<OffsetDateTime, _>("ExecutedAt") else {
-                panic!("every tracking row should carry an ExecutedAt, and one does not");
-            };
-            let Some(version) = row.get::<&str, _>("Version") else {
-                panic!("every tracking row should carry a Version, and one does not");
-            };
-            tracking_rows.push((filename.to_string(), executed_at, version.to_string()));
-        }
-        tracking_rows
-    };
-    let filenames: Vec<&str> = rows
-        .iter()
-        .map(|tracking_row| tracking_row.0.as_str())
-        .collect();
+    let outcome = mssql::delete_a_database_with_a_quote_and_a_bracket_that_does_not_exist().await;
     assert_eq!(
-        filenames,
-        ["20211230_002_Script2.sql", "20211231_001_Script1.sql"],
-        "expected both scripts to be tracked in order, got {rows:#?}"
+        outcome.action.result,
+        Ok(()),
+        "the delete should succeed, and it reports {:?}",
+        outcome.action.result
     );
-    eprintln!("[4/{TOTAL}] END checking the database and the tracking table - passed");
-
-    eprintln!("[5/{TOTAL}] BEGIN deleting the database again");
-    match try_delete_database_if_exists(DatabaseKind::Mssql, &migration_configuration).await {
-        Ok(value) => value,
-        Err(error) => panic!("expected the second delete to succeed: {error:?}"),
-    }
-    let existing_39 = {
-        let config = match Config::from_ado_string(&connection_string) {
-            Ok(config) => config,
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        let tcp = match TcpStream::connect(config.get_addr()).await {
-            Ok(tcp) => tcp,
-            Err(error) => panic!("mssql should accept a connection, and it does not: {error:?}"),
-        };
-        let mut client = match Client::connect(config, tcp.compat_write()).await {
-            Ok(client) => client,
-            Err(error) => panic!("mssql should start a tds session, and it does not: {error:?}"),
-        };
-        let mut query = Query::new("SELECT 1 FROM sys.databases WHERE name = @P1");
-        query.bind(&database_name);
-        let stream = match query.query(&mut client).await {
-            Ok(stream) => stream,
-            Err(error) => panic!("sys.databases should be readable, and it is not: {error:?}"),
-        };
-        let row = match stream.into_row().await {
-            Ok(row) => row,
-            Err(error) => panic!("the row should be collectable, and it is not: {error:?}"),
-        };
-        row.is_some()
-    };
-    assert!(
-        !existing_39,
-        "expected the database to be gone after the second delete"
-    );
-    eprintln!("[5/{TOTAL}] END deleting the database again - passed");
 }
 
 #[cfg(feature = "mssql")]
 #[tokio::test]
 #[traced_test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "each step of the test checks the database before and after the call, so the test reads top to bottom"
-)]
-async fn test_given_slow_first_mssql_script_when_the_run_is_cancelled_during_it_then_later_scripts_do_not_run()
+async fn given_there_is_no_mssql_database_with_a_quote_and_a_bracket_in_its_name_when_delete_runs_then_the_database_still_does_not_exist()
  {
-    // What it asserts.
-    // A new SQL Server container gets a database with a unique name and the
-    // cancel fixtures: a slow first script and a later script. The database
-    // does not exist before the run. The migrations run, and the cancel flag
-    // is set while SQL Server runs the WAITFOR of the first script. The run
-    // returns success, logs "migration process was canceled" at WARN, and
-    // logs no "canceled from the outside". The tracking table holds exactly
-    // 20220201_001_SlowScript.sql. slow_table exists, and later_table does
-    // not.
-    const TOTAL: u8 = 4;
-
-    eprintln!("[1/{TOTAL}] BEGIN starting the mssql container");
-    let (_container, connection_string) = mssql::start_the_container().await;
-    eprintln!("[1/{TOTAL}] END starting the mssql container - passed");
-
-    eprintln!("[2/{TOTAL}] BEGIN running the migrations and cancelling during the first script");
-    let database_name = {
-        let nanos = match SystemTime::now().duration_since(UNIX_EPOCH) {
-            Ok(duration) => duration.subsec_nanos(),
-            Err(error) => panic!("the clock should be after the epoch, and it is not: {error:?}"),
-        };
-        format!("testmssql{}{nanos}", std::process::id())
-    };
-    let existing_40 = {
-        let config = match Config::from_ado_string(&connection_string) {
-            Ok(config) => config,
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        let tcp = match TcpStream::connect(config.get_addr()).await {
-            Ok(tcp) => tcp,
-            Err(error) => panic!("mssql should accept a connection, and it does not: {error:?}"),
-        };
-        let mut client = match Client::connect(config, tcp.compat_write()).await {
-            Ok(client) => client,
-            Err(error) => panic!("mssql should start a tds session, and it does not: {error:?}"),
-        };
-        let mut query = Query::new("SELECT 1 FROM sys.databases WHERE name = @P1");
-        query.bind(&database_name);
-        let stream = match query.query(&mut client).await {
-            Ok(stream) => stream,
-            Err(error) => panic!("sys.databases should be readable, and it is not: {error:?}"),
-        };
-        let row = match stream.into_row().await {
-            Ok(row) => row,
-            Err(error) => panic!("the row should be collectable, and it is not: {error:?}"),
-        };
-        row.is_some()
-    };
+    let outcome = mssql::delete_a_database_with_a_quote_and_a_bracket_that_does_not_exist().await;
     assert!(
-        !existing_40,
-        "expected the database to not exist before the run"
+        !mssql::database_exists(&outcome.connection_string, &outcome.database_name).await,
+        "the database should still not exist after the delete, and it exists"
     );
-    let migration_configuration = match MigrationConfiguration::new(
-        connection_string.as_str(),
-        database_name.as_str(),
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/mssql")
-            .join("test_scripts_cancel"),
-        Vec::<String>::new(),
-    ) {
-        Ok(value) => value,
-        Err(error) => panic!("invalid migration configuration: {error:?}"),
-    };
-    let is_cancelled = AtomicBool::new(false);
-    let run = try_apply_migrations(DatabaseKind::Mssql, &migration_configuration, &is_cancelled);
-    let cancel = async {
-        let mut tries = 0_u32;
-        while !{
-            let config = match Config::from_ado_string(&connection_string) {
-                Ok(config) => config,
-                Err(error) => {
-                    panic!("the connection string should be valid, and it is not: {error:?}")
-                }
-            };
-            let tcp = match TcpStream::connect(config.get_addr()).await {
-                Ok(tcp) => tcp,
-                Err(error) => {
-                    panic!("mssql should accept a connection, and it does not: {error:?}")
-                }
-            };
-            let mut client = match Client::connect(config, tcp.compat_write()).await {
-                Ok(client) => client,
-                Err(error) => {
-                    panic!("mssql should start a tds session, and it does not: {error:?}")
-                }
-            };
-            let mut query = Query::new(
-                "SELECT COUNT(*) FROM sys.dm_exec_requests AS r \
-             CROSS APPLY sys.dm_exec_sql_text(r.sql_handle) AS t \
-             WHERE t.text LIKE @P1 AND r.session_id <> @@SPID",
-            );
-            query.bind(format!("%{}%", "WAITFOR"));
-            let stream = match query.query(&mut client).await {
-                Ok(stream) => stream,
-                Err(error) => {
-                    panic!("the running requests should be readable, and they are not: {error:?}")
-                }
-            };
-            let row = match stream.into_row().await {
-                Ok(row) => row,
-                Err(error) => panic!("the row should be collectable, and it is not: {error:?}"),
-            };
-            row.and_then(|row| row.get::<i32, _>(0)).unwrap_or(0) > 0
-        } {
-            tries += 1;
-            assert!(tries < 200, "expected the slow script to start within 10 s");
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-        is_cancelled.store(true, Ordering::SeqCst);
-    };
-    let (result, ()) = tokio::join!(run, cancel);
-    match result {
-        Ok(value) => value,
-        Err(error) => {
-            panic!("expected a run cancelled between scripts to report success: {error:?}")
-        }
-    }
-    logs_assert(|lines: &[&str]| {
-        const EXPECTED: &str = "migration process was canceled";
-        const LEVEL: &str = " WARN ";
-        let matching: Vec<&&str> = lines
-            .iter()
-            .filter(|line| line.contains(EXPECTED))
-            .collect();
-        if matching.iter().any(|line| line.contains(LEVEL)) {
-            Ok(())
-        } else {
-            Err(format!(
-                "the log should hold {EXPECTED:?} at WARN, and it holds {matching:?}"
-            ))
-        }
-    });
-    assert!(
-        !logs_contain("canceled from the outside"),
-        "expected the cancel between scripts, not before the start"
-    );
-    eprintln!(
-        "[2/{TOTAL}] END running the migrations and cancelling during the first script - passed"
-    );
+}
 
-    eprintln!("[3/{TOTAL}] BEGIN reading the tracking table");
-    let rows = {
-        let mut config = match Config::from_ado_string(&connection_string) {
-            Ok(config) => config,
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        config.database(&database_name);
-        let tcp = match TcpStream::connect(config.get_addr()).await {
-            Ok(tcp) => tcp,
-            Err(error) => panic!("mssql should accept a connection, and it does not: {error:?}"),
-        };
-        let mut client = match Client::connect(config, tcp.compat_write()).await {
-            Ok(client) => client,
-            Err(error) => panic!("mssql should start a tds session, and it does not: {error:?}"),
-        };
-        let stream = match client
-            .simple_query("SELECT Filename, ExecutedAt, Version FROM DbMigrationsRun ORDER BY Id")
-            .await
-        {
-            Ok(stream) => stream,
-            Err(error) => panic!("the tracking table should be readable, and it is not: {error:?}"),
-        };
-        let rows = match stream.into_first_result().await {
-            Ok(rows) => rows,
-            Err(error) => {
-                panic!("the tracking rows should be collectable, and they are not: {error:?}")
-            }
-        };
-        let mut tracking_rows = Vec::with_capacity(rows.len());
-        for row in rows {
-            let Some(filename) = row.get::<&str, _>("Filename") else {
-                panic!("every tracking row should carry a Filename, and one does not");
-            };
-            let Some(executed_at) = row.get::<OffsetDateTime, _>("ExecutedAt") else {
-                panic!("every tracking row should carry an ExecutedAt, and one does not");
-            };
-            let Some(version) = row.get::<&str, _>("Version") else {
-                panic!("every tracking row should carry a Version, and one does not");
-            };
-            tracking_rows.push((filename.to_string(), executed_at, version.to_string()));
-        }
-        tracking_rows
-    };
-    let filenames: Vec<&str> = rows
-        .iter()
-        .map(|tracking_row| tracking_row.0.as_str())
-        .collect();
+#[cfg(feature = "mssql")]
+#[tokio::test]
+#[traced_test]
+async fn given_there_is_no_mssql_database_with_a_quote_and_a_bracket_in_its_name_when_migrations_run_then_the_run_succeeds()
+ {
+    let outcome = mssql::run_the_migrations_on_a_database_with_a_quote_and_a_bracket().await;
+    assert_eq!(
+        outcome.action.result,
+        Ok(()),
+        "the run should succeed, and it reports {:?}",
+        outcome.action.result
+    );
+}
+
+#[cfg(feature = "mssql")]
+#[tokio::test]
+#[traced_test]
+async fn given_there_is_no_mssql_database_with_a_quote_and_a_bracket_in_its_name_when_migrations_run_then_the_log_holds_that_the_migration_process_succeeded()
+ {
+    let _outcome = mssql::run_the_migrations_on_a_database_with_a_quote_and_a_bracket().await;
+    logs_assert(|lines: &[&str]| check_a_log_line_holds(lines, &[MIGRATION_SUCCEEDED], DEBUG));
+}
+
+#[cfg(feature = "mssql")]
+#[tokio::test]
+#[traced_test]
+async fn given_there_is_no_mssql_database_with_a_quote_and_a_bracket_in_its_name_when_migrations_run_then_the_database_is_created()
+ {
+    let outcome = mssql::run_the_migrations_on_a_database_with_a_quote_and_a_bracket().await;
+    assert!(
+        mssql::database_exists(&outcome.connection_string, &outcome.database_name).await,
+        "the run should create the database, and it does not exist"
+    );
+}
+
+#[cfg(feature = "mssql")]
+#[tokio::test]
+#[traced_test]
+async fn given_there_is_no_mssql_database_with_a_quote_and_a_bracket_in_its_name_when_migrations_run_then_the_tracking_table_names_both_scripts_in_order()
+ {
+    let outcome = mssql::run_the_migrations_on_a_database_with_a_quote_and_a_bracket().await;
+    let rows =
+        mssql::read_the_tracking_rows(&outcome.connection_string, &outcome.database_name).await;
+    let filenames = filenames_of(&rows);
     assert_eq!(
         filenames,
-        ["20220201_001_SlowScript.sql"],
-        "expected only the slow script to be tracked, got {rows:#?}"
+        [MSSQL_FIRST_SCRIPT, MSSQL_SECOND_SCRIPT],
+        "the tracking table should name {MSSQL_FIRST_SCRIPT} and {MSSQL_SECOND_SCRIPT} in order, and it names {filenames:?}"
     );
-    eprintln!("[3/{TOTAL}] END reading the tracking table - passed");
+}
 
-    eprintln!("[4/{TOTAL}] BEGIN checking the tables");
-    let table_existing_21 = {
-        let mut config = match Config::from_ado_string(&connection_string) {
-            Ok(config) => config,
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        config.database(&database_name);
-        let tcp = match TcpStream::connect(config.get_addr()).await {
-            Ok(tcp) => tcp,
-            Err(error) => panic!("mssql should accept a connection, and it does not: {error:?}"),
-        };
-        let mut client = match Client::connect(config, tcp.compat_write()).await {
-            Ok(client) => client,
-            Err(error) => panic!("mssql should start a tds session, and it does not: {error:?}"),
-        };
-        let mut query = Query::new("SELECT 1 FROM sysobjects WHERE name = @P1 AND xtype = 'U'");
-        query.bind("slow_table");
-        let stream = match query.query(&mut client).await {
-            Ok(stream) => stream,
-            Err(error) => panic!("sysobjects should be readable, and it is not: {error:?}"),
-        };
-        let row = match stream.into_row().await {
-            Ok(row) => row,
-            Err(error) => panic!("the row should be collectable, and it is not: {error:?}"),
-        };
-        row.is_some()
-    };
-    assert!(
-        table_existing_21,
-        "expected slow_table to have been created by the slow script"
+#[cfg(feature = "mssql")]
+#[tokio::test]
+#[traced_test]
+async fn given_there_is_an_mssql_database_with_a_quote_and_a_bracket_in_its_name_when_delete_runs_then_the_delete_succeeds()
+ {
+    let outcome = mssql::delete_a_migrated_database_with_a_quote_and_a_bracket().await;
+    assert_eq!(
+        outcome.action.result,
+        Ok(()),
+        "the delete should succeed, and it reports {:?}",
+        outcome.action.result
     );
-    let table_existing_22 = {
-        let mut config = match Config::from_ado_string(&connection_string) {
-            Ok(config) => config,
-            Err(error) => panic!("the connection string should be valid, and it is not: {error:?}"),
-        };
-        config.database(&database_name);
-        let tcp = match TcpStream::connect(config.get_addr()).await {
-            Ok(tcp) => tcp,
-            Err(error) => panic!("mssql should accept a connection, and it does not: {error:?}"),
-        };
-        let mut client = match Client::connect(config, tcp.compat_write()).await {
-            Ok(client) => client,
-            Err(error) => panic!("mssql should start a tds session, and it does not: {error:?}"),
-        };
-        let mut query = Query::new("SELECT 1 FROM sysobjects WHERE name = @P1 AND xtype = 'U'");
-        query.bind("later_table");
-        let stream = match query.query(&mut client).await {
-            Ok(stream) => stream,
-            Err(error) => panic!("sysobjects should be readable, and it is not: {error:?}"),
-        };
-        let row = match stream.into_row().await {
-            Ok(row) => row,
-            Err(error) => panic!("the row should be collectable, and it is not: {error:?}"),
-        };
-        row.is_some()
-    };
+}
+
+#[cfg(feature = "mssql")]
+#[tokio::test]
+#[traced_test]
+async fn given_there_is_an_mssql_database_with_a_quote_and_a_bracket_in_its_name_when_delete_runs_then_the_database_no_longer_exists()
+ {
+    let outcome = mssql::delete_a_migrated_database_with_a_quote_and_a_bracket().await;
     assert!(
-        !table_existing_22,
-        "expected later_table to not exist, because the run stopped before the later script"
+        !mssql::database_exists(&outcome.connection_string, &outcome.database_name).await,
+        "the database should be gone after the delete, and it exists"
     );
-    eprintln!("[4/{TOTAL}] END checking the tables - passed");
+}
+
+#[cfg(feature = "mssql")]
+#[tokio::test]
+#[traced_test]
+async fn given_slow_first_mssql_script_when_the_run_is_cancelled_during_it_then_the_run_succeeds() {
+    let outcome = mssql::cancel_the_run_during_the_slow_first_script().await;
+    assert_eq!(
+        outcome.action.result,
+        Ok(()),
+        "the run cancelled between scripts should succeed, and it reports {:?}",
+        outcome.action.result
+    );
+}
+
+#[cfg(feature = "mssql")]
+#[tokio::test]
+#[traced_test]
+async fn given_slow_first_mssql_script_when_the_run_is_cancelled_during_it_then_the_log_warns_that_the_run_was_cancelled()
+ {
+    let _outcome = mssql::cancel_the_run_during_the_slow_first_script().await;
+    logs_assert(|lines: &[&str]| check_a_log_line_holds(lines, &[CANCELLED], WARN));
+}
+
+#[cfg(feature = "mssql")]
+#[tokio::test]
+#[traced_test]
+async fn given_slow_first_mssql_script_when_the_run_is_cancelled_during_it_then_the_log_holds_no_cancel_from_the_outside()
+ {
+    let _outcome = mssql::cancel_the_run_during_the_slow_first_script().await;
+    assert!(
+        !logs_contain(CANCELLED_FROM_THE_OUTSIDE),
+        "the log should not hold {CANCELLED_FROM_THE_OUTSIDE:?}, and it does"
+    );
+}
+
+#[cfg(feature = "mssql")]
+#[tokio::test]
+#[traced_test]
+async fn given_slow_first_mssql_script_when_the_run_is_cancelled_during_it_then_the_tracking_table_names_only_the_slow_script()
+ {
+    let outcome = mssql::cancel_the_run_during_the_slow_first_script().await;
+    let rows =
+        mssql::read_the_tracking_rows(&outcome.connection_string, &outcome.database_name).await;
+    let filenames = filenames_of(&rows);
+    const MSSQL_SLOW_SCRIPT: &str = "20220201_001_SlowScript.sql";
+    assert_eq!(
+        filenames,
+        [MSSQL_SLOW_SCRIPT],
+        "the tracking table should name only {MSSQL_SLOW_SCRIPT}, and it names {filenames:?}"
+    );
+}
+
+#[cfg(feature = "mssql")]
+#[tokio::test]
+#[traced_test]
+async fn given_slow_first_mssql_script_when_the_run_is_cancelled_during_it_then_the_table_of_the_slow_script_exists()
+ {
+    let outcome = mssql::cancel_the_run_during_the_slow_first_script().await;
+    assert!(
+        mssql::table_exists(
+            &outcome.connection_string,
+            &outcome.database_name,
+            SLOW_TABLE
+        )
+        .await,
+        "{SLOW_TABLE} should have been created by the slow script, and it does not exist"
+    );
+}
+
+#[cfg(feature = "mssql")]
+#[tokio::test]
+#[traced_test]
+async fn given_slow_first_mssql_script_when_the_run_is_cancelled_during_it_then_the_table_of_the_later_script_does_not_exist()
+ {
+    let outcome = mssql::cancel_the_run_during_the_slow_first_script().await;
+    assert!(
+        !mssql::table_exists(
+            &outcome.connection_string,
+            &outcome.database_name,
+            LATER_TABLE
+        )
+        .await,
+        "{LATER_TABLE} should not exist, because the run stopped before the later script, and it exists"
+    );
 }

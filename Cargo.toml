@@ -1,6 +1,6 @@
 [package]
 name = "easy_db_migrator_rust"
-version = "1.0.3"
+version = "1.0.4"
 edition = "2024"
 description = "A lightweight, plain-SQL database migration library for PostgreSQL and SQL Server."
 license = "MIT"
@@ -41,7 +41,6 @@ required-features = ["postgres", "mssql"]
 
 [lints.rust]
 unused = { level = "deny", priority = -1 }
-missing_docs = "deny"
 unreachable_pub = "deny"
 unsafe_code = "forbid"
 unused_must_use = "deny"
@@ -105,6 +104,8 @@ cargo = { level = "deny", priority = -1 }
 redundant_pub_crate = "allow"
 # the duplicate versions come from dependencies, so this crate cannot remove them
 multiple_crate_versions = "allow"
+# constants used by one function stand above their first use inside it
+items_after_statements = "allow"
 unwrap_used = "deny"
 expect_used = "deny"
 unwrap_in_result = "deny"

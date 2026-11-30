@@ -30,6 +30,7 @@ async fn try_connect_target(
     Ok(PgConnection::connect_with(&pg_connect_options).await?)
 }
 
+#[must_use]
 #[inline]
 fn determine_the_quoted_database_name(migration_configuration: &MigrationConfiguration) -> String {
     format!(
@@ -38,6 +39,7 @@ fn determine_the_quoted_database_name(migration_configuration: &MigrationConfigu
     )
 }
 
+#[must_use]
 #[inline]
 fn determine_the_drop_database_query(migration_configuration: &MigrationConfiguration) -> String {
     format!(
@@ -46,6 +48,7 @@ fn determine_the_drop_database_query(migration_configuration: &MigrationConfigur
     )
 }
 
+#[must_use]
 #[inline]
 fn determine_the_create_database_query(migration_configuration: &MigrationConfiguration) -> String {
     format!(

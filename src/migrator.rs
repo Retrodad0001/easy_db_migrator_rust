@@ -2,7 +2,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use time::OffsetDateTime;
-use tracing::{error, info, warn};
+use tracing::{debug, error, warn};
 
 use crate::{
     backend::{self, run_migration_result_kind::RunMigrationResultKind},
@@ -36,7 +36,7 @@ pub async fn try_delete_database_if_exists(
 
     match result {
         Ok(()) => {
-            info!("DeleteDatabaseIfExistAsync has executed");
+            debug!("DeleteDatabaseIfExistAsync has executed");
             Ok(())
         }
         Err(error) => {
@@ -72,7 +72,7 @@ pub async fn try_apply_migrations(
         return Ok(());
     }
 
-    info!(
+    debug!(
         database = migration_configuration.database_name.as_str(),
         "start running migrations for database"
     );
@@ -95,7 +95,7 @@ pub async fn try_apply_migrations(
             SETUP_DATABASE_FAILED.to_string(),
         ));
     }
-    info!("setup database executed successfully");
+    debug!("setup database executed successfully");
 
     let tracking_table_result = match database_kind {
         #[cfg(feature = "postgres")]
@@ -115,7 +115,7 @@ pub async fn try_apply_migrations(
             SETUP_TRACKING_TABLE_FAILED.to_string(),
         ));
     }
-    info!("setup versioning table executed successfully");
+    debug!("setup versioning table executed successfully");
 
     let scripts_result = try_list_the_script_filenames(&migration_configuration.scripts_directory)
         .map(|filenames| {
@@ -145,15 +145,11 @@ pub async fn try_apply_migrations(
     .await
     {
         RunOutcomeKind::Cancelled => Ok(()),
-        RunOutcomeKind::Completed {
-            all_succeeded: true,
-        } => {
-            info!("migration process executed successfully");
+        RunOutcomeKind::Succeeded => {
+            debug!("migration process executed successfully");
             Ok(())
         }
-        RunOutcomeKind::Completed {
-            all_succeeded: false,
-        } => {
+        RunOutcomeKind::Failed => {
             error!("{MIGRATION_FAILED}");
             Err(ErrorKind::MigrationFailed(MIGRATION_FAILED.to_string()))
         }
@@ -207,10 +203,10 @@ async fn run_migration_scripts(
                 return RunOutcomeKind::Cancelled;
             }
             Ok(RunMigrationResultKind::MigrationScriptExecuted) => {
-                info!(filename = script.filename.as_str(), "script was run");
+                debug!(filename = script.filename.as_str(), "script was run");
             }
             Ok(RunMigrationResultKind::ScriptSkippedBecauseAlreadyRun) => {
-                info!(
+                debug!(
                     filename = script.filename.as_str(),
                     "script was not run because script was already executed"
                 );
@@ -222,8 +218,10 @@ async fn run_migration_scripts(
         }
     }
 
-    RunOutcomeKind::Completed {
-        all_succeeded: !skip_due_to_previous_error,
+    if skip_due_to_previous_error {
+        RunOutcomeKind::Failed
+    } else {
+        RunOutcomeKind::Succeeded
     }
 }
 

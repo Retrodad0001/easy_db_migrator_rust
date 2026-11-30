@@ -1,4 +1,5 @@
 pub(crate) enum RunOutcomeKind {
-    Completed { all_succeeded: bool },
+    Succeeded,
+    Failed,
     Cancelled,
 }
