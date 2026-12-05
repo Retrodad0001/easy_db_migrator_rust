@@ -156,6 +156,7 @@ pub async fn try_apply_migrations(
     }
 }
 
+/// Runs the scripts in order. After a script fails, the scripts after it are skipped; when the cancel flag is set, the run stops.
 async fn run_migration_scripts(
     database_kind: DatabaseKind,
     migration_configuration: &MigrationConfiguration,
@@ -225,6 +226,7 @@ async fn run_migration_scripts(
     }
 }
 
+/// Lists the filenames of the files in the scripts directory, leaving out subdirectories.
 fn try_list_the_script_filenames(path: &Path) -> Result<Vec<String>, ErrorKind> {
     let entries = std::fs::read_dir(path).map_err(|error| ErrorKind::ScriptsDirectory {
         path: path.to_path_buf(),
@@ -253,6 +255,7 @@ fn try_list_the_script_filenames(path: &Path) -> Result<Vec<String>, ErrorKind> 
     Ok(filenames)
 }
 
+/// Leaves out the filenames of the excluded scripts.
 #[inline]
 fn determine_the_included_filenames(
     filenames: Vec<String>,
@@ -264,6 +267,7 @@ fn determine_the_included_filenames(
         .collect()
 }
 
+/// Reads each script file, returning its filename with its content.
 fn try_read_the_scripts(
     path: &Path,
     filenames: &[String],
@@ -281,6 +285,7 @@ fn try_read_the_scripts(
     Ok(script_files)
 }
 
+/// Checks every script and sorts the scripts by date and then by sequence number.
 #[inline]
 fn try_determine_the_ordered_scripts(
     script_files: Vec<(String, String)>,

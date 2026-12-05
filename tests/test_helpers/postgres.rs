@@ -12,8 +12,8 @@ use testcontainers::core::WaitFor;
 use testcontainers::runners::AsyncRunner;
 
 use super::{
-    ActionReport, ScenarioOutcome, TrackingRow, apply_the_migrations, delete_the_database,
-    expect_ok, migration_configuration, unique_database_name,
+    ActionReport, DatabaseAvailabilityKind, ScenarioOutcome, TrackingRow, apply_the_migrations,
+    delete_the_database, expect_ok, migration_configuration, unique_database_name,
 };
 
 const DATABASE_NAME_PREFIX: &str = "testpostgres";
@@ -62,6 +62,7 @@ async fn connect(connection_string: &str, database_name: &str) -> PgConnection {
     )
 }
 
+/// Creates the database before the migrations run, so a test can start from an existing database.
 pub(crate) async fn create_the_database(connection_string: &str, database_name: &str) {
     let mut connection = connect(connection_string, "postgres").await;
     let _execute_result = expect_ok(
@@ -74,6 +75,7 @@ pub(crate) async fn create_the_database(connection_string: &str, database_name: 
     );
 }
 
+/// Runs a setup statement in the database, and panics when it fails.
 pub(crate) async fn execute_in_the_database(
     connection_string: &str,
     database_name: &str,
@@ -86,16 +88,21 @@ pub(crate) async fn execute_in_the_database(
     );
 }
 
-pub(crate) async fn set_whether_the_database_accepts_connections(
+/// Lets the database accept connections or refuse them, so a test can make the migrations fail to connect.
+pub(crate) async fn set_the_availability_of_the_database(
     connection_string: &str,
     database_name: &str,
-    is_accepting: bool,
+    availability: DatabaseAvailabilityKind,
 ) {
+    let allow_connections = match availability {
+        DatabaseAvailabilityKind::Online => "true",
+        DatabaseAvailabilityKind::Offline => "false",
+    };
     let mut connection = connect(connection_string, "postgres").await;
     let _execute_result = expect_ok(
         connection
             .execute(AssertSqlSafe(format!(
-                "ALTER DATABASE \"{database_name}\" WITH ALLOW_CONNECTIONS {is_accepting}"
+                "ALTER DATABASE \"{database_name}\" WITH ALLOW_CONNECTIONS {allow_connections}"
             )))
             .await,
         "failed to change whether the database accepts connections",
@@ -198,6 +205,7 @@ async fn is_a_query_running(connection_string: &str, query_text: &str) -> bool {
     running > 0
 }
 
+/// Waits until the slow script is running on the server, then sets the cancel flag.
 async fn cancel_once_the_slow_script_runs(connection_string: &str, is_cancelled: &AtomicBool) {
     const SLOW_QUERY_TEXT: &str = "pg_sleep";
     let mut tries = 0_u32;
@@ -331,7 +339,12 @@ pub(crate) async fn run_the_migrations_on_a_database_that_refuses_connections() 
     let (container, connection_string) = start_the_container().await;
     let database_name = unique_database_name(DATABASE_NAME_PREFIX);
     create_the_database(&connection_string, &database_name).await;
-    set_whether_the_database_accepts_connections(&connection_string, &database_name, false).await;
+    set_the_availability_of_the_database(
+        &connection_string,
+        &database_name,
+        DatabaseAvailabilityKind::Offline,
+    )
+    .await;
     assert!(
         database_exists(&connection_string, &database_name).await,
         "the database should exist before the run, and it does not"

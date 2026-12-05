@@ -13,6 +13,15 @@ use easy_db_migrator_rust::{
 use testcontainers::{ContainerAsync, GenericImage};
 use time::OffsetDateTime;
 
+/// Whether a database lets clients connect to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DatabaseAvailabilityKind {
+    /// Clients can connect to the database.
+    Online,
+    /// The database refuses connections.
+    Offline,
+}
+
 /// What an action reported, and the moments just before it started and just after it ended.
 pub(crate) struct ActionReport {
     pub(crate) result: Result<(), String>,

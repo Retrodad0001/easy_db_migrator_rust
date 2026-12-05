@@ -2,15 +2,25 @@ use time::{Date, Month};
 
 use crate::error_kind::ErrorKind;
 
+/// A migration script, named `yyyyMMdd_NNN_name.sql`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Script {
+    /// The filename of the script.
     pub(crate) filename: String,
+    /// The SQL the script runs.
     pub(crate) content: String,
+    /// The date at the start of the filename (`yyyyMMdd`).
     pub(crate) date_part: Date,
+    /// The sequence number after the date (`NNN`), which orders scripts of the same day.
     pub(crate) sequence_part: u32,
 }
 
 impl Script {
+    /// Checks the filename and content of a script and reads the date and sequence number from the filename.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::InvalidScriptName`] when the filename or the content is empty, or when the filename does not match `yyyyMMdd_NNN_name.sql` with a real date.
     pub(crate) fn new(filename: String, content: String) -> Result<Self, ErrorKind> {
         if filename.trim().is_empty() {
             return Err(ErrorKind::InvalidScriptName {

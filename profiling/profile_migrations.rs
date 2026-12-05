@@ -12,6 +12,7 @@ use std::sync::atomic::AtomicBool;
 #[global_allocator]
 static ALLOCATOR: dhat::Alloc = dhat::Alloc;
 
+/// Turns the database name given on the command line, `postgres` or `mssql`, into its kind.
 #[inline]
 fn try_determine_the_database_kind(name: &str) -> Result<DatabaseKind, ErrorKind> {
     match name {

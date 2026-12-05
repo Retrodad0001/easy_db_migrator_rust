@@ -35,12 +35,12 @@ jobs:
       - name: Install cargo-audit, cargo-deny, cargo-machete and cargo-semver-checks
         uses: taiki-e/install-action@7572810d7dd469b651bb7793945692cf78da5dd7 # v2
         with:
-          tool: cargo-audit@0.23.0,cargo-deny@0.22.2,cargo-machete@0.10.1,cargo-semver-checks@0.51.0
+          tool: cargo-audit@0.23.0,cargo-deny@0.22.3,cargo-machete@0.10.1,cargo-semver-checks@0.52.0
 
       - name: Install rumdl and typos
         run: |
-          cargo install --locked rumdl --version 0.3.5
-          cargo install --locked typos-cli --version 1.52.2
+          cargo install --locked rumdl --version 0.3.11
+          cargo install --locked typos-cli --version 1.53.0
 
       # every check below runs even when an earlier one failed, as in validate.bat,
       # and any failed check fails the job

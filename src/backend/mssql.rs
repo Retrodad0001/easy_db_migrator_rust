@@ -16,8 +16,10 @@ use crate::{
     script::Script,
 };
 
+/// The table that lists every script that ran, with the time it ran and the crate version.
 const TRACKING_TABLE: &str = "DbMigrationsRun";
 
+/// Connects to the server with the connection string as it is, to create or drop the target database.
 async fn try_connect_admin(
     migration_configuration: &MigrationConfiguration,
 ) -> Result<Client<Compat<TcpStream>>, ErrorKind> {
@@ -25,6 +27,7 @@ async fn try_connect_admin(
     try_connect(config).await
 }
 
+/// Connects to the target database of the configuration.
 async fn try_connect_target(
     migration_configuration: &MigrationConfiguration,
 ) -> Result<Client<Compat<TcpStream>>, ErrorKind> {
@@ -33,12 +36,14 @@ async fn try_connect_target(
     try_connect(config).await
 }
 
+/// Opens a TCP connection to the server and logs in.
 async fn try_connect(config: Config) -> Result<Client<Compat<TcpStream>>, ErrorKind> {
     let tcp_stream = TcpStream::connect(config.get_addr()).await?;
     tcp_stream.set_nodelay(true)?;
     Ok(Client::connect(config, tcp_stream.compat_write()).await?)
 }
 
+/// The database name quoted for use in SQL, with the quote character inside it doubled.
 #[must_use]
 #[inline]
 fn determine_the_quoted_database_name(migration_configuration: &MigrationConfiguration) -> String {
@@ -48,6 +53,7 @@ fn determine_the_quoted_database_name(migration_configuration: &MigrationConfigu
     )
 }
 
+/// The query that drops the database when it exists.
 #[must_use]
 #[inline]
 fn determine_the_drop_database_query(migration_configuration: &MigrationConfiguration) -> String {
@@ -62,6 +68,7 @@ fn determine_the_drop_database_query(migration_configuration: &MigrationConfigur
     )
 }
 
+/// The query that creates the database.
 #[must_use]
 #[inline]
 fn determine_the_create_database_query(migration_configuration: &MigrationConfiguration) -> String {
@@ -74,6 +81,7 @@ fn determine_the_create_database_query(migration_configuration: &MigrationConfig
     )
 }
 
+/// Drops the database of the configuration when it exists.
 pub(crate) async fn try_delete_database_if_exists(
     migration_configuration: &MigrationConfiguration,
 ) -> Result<(), ErrorKind> {
@@ -84,6 +92,7 @@ pub(crate) async fn try_delete_database_if_exists(
     Ok(())
 }
 
+/// Creates the database of the configuration when it does not exist yet.
 pub(crate) async fn try_create_database_if_missing(
     migration_configuration: &MigrationConfiguration,
 ) -> Result<(), ErrorKind> {
@@ -94,6 +103,7 @@ pub(crate) async fn try_create_database_if_missing(
     Ok(())
 }
 
+/// Creates the tracking table in the target database when it does not exist yet.
 pub(crate) async fn try_ensure_tracking_table(
     migration_configuration: &MigrationConfiguration,
 ) -> Result<(), ErrorKind> {
@@ -113,6 +123,7 @@ pub(crate) async fn try_ensure_tracking_table(
     Ok(())
 }
 
+/// Runs one script in a transaction and adds it to the tracking table, unless the cancel flag is set or the script is already in the tracking table.
 pub(crate) async fn try_run_script(
     migration_configuration: &MigrationConfiguration,
     script: &Script,
@@ -158,6 +169,7 @@ pub(crate) async fn try_run_script(
     Ok(RunMigrationResultKind::MigrationScriptExecuted)
 }
 
+/// Runs the script and adds it to the tracking table in one transaction, so both happen or neither does.
 async fn try_run_script_in_transaction(
     client: &mut Client<Compat<TcpStream>>,
     script: &Script,

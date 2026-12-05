@@ -6,9 +6,13 @@ use crate::error_kind::ErrorKind;
 /// target, where the migration scripts live, and which scripts to leave out.
 #[derive(Debug, Clone)]
 pub struct MigrationConfiguration {
+    /// The connection string of the database server.
     pub(crate) connection_string: String,
+    /// The name of the database the scripts run on, created when it does not exist.
     pub(crate) database_name: String,
+    /// The directory that holds the `.sql` migration scripts.
     pub(crate) scripts_directory: PathBuf,
+    /// The filenames of the scripts that do not run.
     pub(crate) excluded_scripts: Vec<String>,
 }
 

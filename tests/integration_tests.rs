@@ -1,8 +1,10 @@
+//! Integration tests that run the migrations against PostgreSQL and SQL Server in test containers.
+
 #![allow(clippy::panic, reason = "a test fails by panicking")]
 
 mod test_helpers;
 
-use test_helpers::TrackingRow;
+use test_helpers::{DatabaseAvailabilityKind, TrackingRow};
 use tracing_test::traced_test;
 
 #[cfg(feature = "postgres")]
@@ -715,10 +717,10 @@ async fn given_postgres_database_refuses_connections_when_migrations_run_then_th
 async fn given_postgres_database_refuses_connections_when_migrations_run_then_the_tracking_table_does_not_exist()
  {
     let outcome = postgres::run_the_migrations_on_a_database_that_refuses_connections().await;
-    postgres::set_whether_the_database_accepts_connections(
+    postgres::set_the_availability_of_the_database(
         &outcome.connection_string,
         &outcome.database_name,
-        true,
+        DatabaseAvailabilityKind::Online,
     )
     .await;
     assert!(
@@ -737,10 +739,10 @@ async fn given_postgres_database_refuses_connections_when_migrations_run_then_th
 #[traced_test]
 async fn given_postgres_database_refuses_connections_when_migrations_run_then_no_table_exists() {
     let outcome = postgres::run_the_migrations_on_a_database_that_refuses_connections().await;
-    postgres::set_whether_the_database_accepts_connections(
+    postgres::set_the_availability_of_the_database(
         &outcome.connection_string,
         &outcome.database_name,
-        true,
+        DatabaseAvailabilityKind::Online,
     )
     .await;
     let tables =
@@ -1813,10 +1815,10 @@ async fn given_mssql_database_is_offline_when_migrations_run_then_the_database_i
 async fn given_mssql_database_is_offline_when_migrations_run_then_the_tracking_table_does_not_exist()
  {
     let outcome = mssql::run_the_migrations_on_an_offline_database().await;
-    mssql::set_whether_the_database_is_online(
+    mssql::set_the_availability_of_the_database(
         &outcome.connection_string,
         &outcome.database_name,
-        true,
+        DatabaseAvailabilityKind::Online,
     )
     .await;
     assert!(
@@ -1835,10 +1837,10 @@ async fn given_mssql_database_is_offline_when_migrations_run_then_the_tracking_t
 #[traced_test]
 async fn given_mssql_database_is_offline_when_migrations_run_then_no_table_exists() {
     let outcome = mssql::run_the_migrations_on_an_offline_database().await;
-    mssql::set_whether_the_database_is_online(
+    mssql::set_the_availability_of_the_database(
         &outcome.connection_string,
         &outcome.database_name,
-        true,
+        DatabaseAvailabilityKind::Online,
     )
     .await;
     let tables = mssql::read_the_tables(&outcome.connection_string, &outcome.database_name).await;

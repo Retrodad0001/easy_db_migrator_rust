@@ -1,6 +1,6 @@
 [package]
 name = "easy_db_migrator_rust"
-version = "1.0.4"
+version = "1.0.5"
 edition = "2024"
 description = "A lightweight, plain-SQL database migration library for PostgreSQL and SQL Server."
 license = "MIT"
@@ -18,7 +18,7 @@ dhat-heap = []
 [dependencies]
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-native-roots", "postgres", "time"], optional = true }
 thiserror = "2.0.21"
-tiberius = { version = "0.12.3", default-features = false, features = ["tds73", "time", "native-tls"], optional = true }
+tiberius = { version = "0.13.0", default-features = false, features = ["tds73", "time", "native-tls"], optional = true }
 time = "0.3.55"
 tokio = { version = "1.53.3", features = ["rt-multi-thread", "macros", "time", "sync"] }
 tokio-util = { version = "0.7.19", features = ["compat"], optional = true }
@@ -94,6 +94,7 @@ unstable_features = "deny"
 unused_crate_dependencies = "deny"
 unused_import_braces = "deny"
 unused_results = "deny"
+missing_docs = "deny"
 variant_size_differences = "deny"
 
 [lints.clippy]
@@ -143,6 +144,7 @@ manual_let_else = "deny"
 match_same_arms = "deny"
 redundant_else = "deny"
 semicolon_if_nothing_returned = "deny"
+missing_docs_in_private_items = "deny"
 
 [profile.release]
 lto = true

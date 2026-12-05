@@ -13,8 +13,8 @@ use tokio::net::TcpStream;
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 
 use super::{
-    ActionReport, ScenarioOutcome, TrackingRow, apply_the_migrations, delete_the_database,
-    expect_ok, migration_configuration, unique_database_name,
+    ActionReport, DatabaseAvailabilityKind, ScenarioOutcome, TrackingRow, apply_the_migrations,
+    delete_the_database, expect_ok, migration_configuration, unique_database_name,
 };
 
 const DATABASE_NAME_PREFIX: &str = "testmssql";
@@ -78,6 +78,7 @@ async fn connect(
     )
 }
 
+/// Creates the database before the migrations run, so a test can start from an existing database.
 pub(crate) async fn create_the_database(connection_string: &str, database_name: &str) {
     let mut client = connect(connection_string, None).await;
     let _execute_result = expect_ok(
@@ -88,6 +89,7 @@ pub(crate) async fn create_the_database(connection_string: &str, database_name: 
     );
 }
 
+/// Runs a setup statement in the database, and panics when it fails.
 pub(crate) async fn execute_in_the_database(
     connection_string: &str,
     database_name: &str,
@@ -100,16 +102,18 @@ pub(crate) async fn execute_in_the_database(
     );
 }
 
-pub(crate) async fn set_whether_the_database_is_online(
+/// Takes the database online or offline, so a test can make the migrations fail to connect.
+pub(crate) async fn set_the_availability_of_the_database(
     connection_string: &str,
     database_name: &str,
-    is_online: bool,
+    availability: DatabaseAvailabilityKind,
 ) {
     let mut client = connect(connection_string, None).await;
-    let sql = if is_online {
-        format!("ALTER DATABASE [{database_name}] SET ONLINE")
-    } else {
-        format!("ALTER DATABASE [{database_name}] SET OFFLINE WITH ROLLBACK IMMEDIATE")
+    let sql = match availability {
+        DatabaseAvailabilityKind::Online => format!("ALTER DATABASE [{database_name}] SET ONLINE"),
+        DatabaseAvailabilityKind::Offline => {
+            format!("ALTER DATABASE [{database_name}] SET OFFLINE WITH ROLLBACK IMMEDIATE")
+        }
     };
     let _execute_result = expect_ok(
         Query::new(sql).execute(&mut client).await,
@@ -252,6 +256,7 @@ async fn is_a_request_running(connection_string: &str, request_text: &str) -> bo
     row.and_then(|row| row.get::<i32, _>(0)).unwrap_or(0) > 0
 }
 
+/// Waits until the slow script is running on the server, then sets the cancel flag.
 async fn cancel_once_the_slow_script_runs(connection_string: &str, is_cancelled: &AtomicBool) {
     const SLOW_REQUEST_TEXT: &str = "WAITFOR";
     let mut tries = 0_u32;
@@ -385,7 +390,12 @@ pub(crate) async fn run_the_migrations_on_an_offline_database() -> ScenarioOutco
     let (container, connection_string) = start_the_container().await;
     let database_name = unique_database_name(DATABASE_NAME_PREFIX);
     create_the_database(&connection_string, &database_name).await;
-    set_whether_the_database_is_online(&connection_string, &database_name, false).await;
+    set_the_availability_of_the_database(
+        &connection_string,
+        &database_name,
+        DatabaseAvailabilityKind::Offline,
+    )
+    .await;
     assert!(
         database_exists(&connection_string, &database_name).await,
         "the database should exist before the run, and it does not"
@@ -536,7 +546,11 @@ pub(crate) async fn cancel_the_run_during_the_slow_first_script() -> ScenarioOut
         migration_configuration(&connection_string, &database_name, CANCEL_SCRIPTS, &[]);
     let is_cancelled = AtomicBool::new(false);
     let (action, ()) = tokio::join!(
-        apply_the_migrations(DatabaseKind::Mssql, &configuration, &is_cancelled),
+        Box::pin(apply_the_migrations(
+            DatabaseKind::Mssql,
+            &configuration,
+            &is_cancelled
+        )),
         cancel_once_the_slow_script_runs(&connection_string, &is_cancelled)
     );
     ScenarioOutcome {
