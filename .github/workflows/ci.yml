@@ -39,7 +39,7 @@ jobs:
 
       - name: Install rumdl and typos
         run: |
-          cargo install --locked rumdl --version 0.3.11
+          cargo install --locked rumdl --version 0.4.2
           cargo install --locked typos-cli --version 1.53.0
 
       # every check below runs even when an earlier one failed, as in validate.bat,
